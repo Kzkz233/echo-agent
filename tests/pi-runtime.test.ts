@@ -42,6 +42,7 @@ test('Pi publishes one progress message and can finish with a structured reply t
   assert.equal(run.state, 'succeeded', run.error ?? 'Synthetic run did not complete');
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[0].tools.find((tool: any) => tool.function.name === 'echo_respond').function.parameters.properties.targetId.enum, ['core.chat']);
+  assert.equal(requests[0].tools.find((tool: any) => tool.function.name === 'echo_respond').function.parameters.properties.imageKey, undefined);
   assert.equal(run.result, 'Sources confirmed.\n\nNo archive operation was committed.');
   assert.deepEqual(app.store.allMessages(chat.id).filter(m => m.role === 'assistant').map(m => [m.meta.replyPhase, m.text]),
     [['progress', 'Checking the sources.'], ['final', 'Sources confirmed.\n\nNo archive operation was committed.']]);

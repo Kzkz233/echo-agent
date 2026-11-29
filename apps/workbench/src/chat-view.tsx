@@ -72,6 +72,12 @@ const cached = <T,>(key: string, fallback: T): T => {
 };
 const defaultContextLimit = contextCompaction.parse({}).triggerTokens;
 const localChat = (plan?: DeliveryPlan) => !plan?.targets || plan.targets.some((target) => target.id === 'core.chat');
+function repliesInDialogue(run: Run) {
+  if (run.meta.workSession) return false;
+  const plan = run.meta.delivery as DeliveryPlan | undefined;
+  return plan ? plan.targets.some(target => target.id === 'core.chat' && target.ready)
+    : run.source === 'human' && !run.meta.origin && !run.meta.bubble;
+}
 const streamsInChat = (run: Run) => {
   const plan = run.meta.delivery as DeliveryPlan | undefined;
   return localChat(plan) && (plan?.targets.length ?? 0) <= 1;
@@ -210,8 +216,12 @@ export function ChatView({ data, act, setPage, openTask, fixedConversationId, ed
         return { messages: [...prefix, ...response.messages], older: prefix.length ? previous.older : response.hasOlder };
       });
       for (const run of runs as Run[]) if (!streamsInChat(run)) hiddenRuns.current.add(run.id);
-      setBusy(response.busy || runs.some((run: any) => run.state === 'running'));
-      setActiveRun(runs.find((run: any) => run.state === 'running')?.id);
+      const active = (runs as Run[]).find(run => run.state === 'running');
+      const chatPending = active && repliesInDialogue(active) && !response.messages.some((message: Message) =>
+        message.runId === active.id && message.role === 'assistant' && message.meta.replyPhase === 'final');
+      const preparingChat = !active && response.inputs?.some((item: any) => item.dialoguePending && item.state === 'running');
+      setBusy(dialogue ? Boolean(chatPending || preparingChat) : Boolean(response.busy || active));
+      setActiveRun(active?.id);
       setLastRun((runs as Run[]).find((run) => run.meta.generationMetrics || run.state === 'succeeded'));
       setFailedRuns(Object.fromEntries(
         (runs as Run[])
@@ -238,6 +248,7 @@ export function ChatView({ data, act, setPage, openTask, fixedConversationId, ed
     setStream('');
     setReferences(undefined);
     setBusy(false);
+    setActiveRun(undefined);
     setFailedRuns({});
     setUnresolved(false);
     stick.current = true;
@@ -257,24 +268,29 @@ export function ChatView({ data, act, setPage, openTask, fixedConversationId, ed
       if (e.type === 'run.metrics') setLastRun(e.data.run);
       if (e.type === 'run.started') {
         if (!streamsInChat(e.data.run)) hiddenRuns.current.add(e.data.run.id);
-        setBusy(true);
+        setBusy(!dialogue || repliesInDialogue(e.data.run));
         setActiveRun(e.data.run.id);
+        void load().catch(() => {});
       }
       if (e.type === 'input.changed') void load().catch(() => {});
       if (e.type === 'run.delta') {
-        if (!surface && hiddenRuns.current.has(e.data.runId)) return;
+        if (dialogue || (!surface && hiddenRuns.current.has(e.data.runId))) return;
         setStream((s) => s + e.data.text);
         if (!stick.current) setNewMessages(true);
       }
       if (['run.completed', 'message.posted'].includes(e.type)) {
         setStream('');
         void load().catch(() => {});
-        if (!stick.current) setNewMessages(true);
+        if (!dialogue && !stick.current) setNewMessages(true);
       }
     };
     window.addEventListener('echo-event', listener);
     return () => window.removeEventListener('echo-event', listener);
-  }, [selected, load, surface, resetPacing]);
+  }, [selected, load, surface, dialogue, resetPacing]);
+  const newestDialogueSeq = dialogue ? visibleMessages.at(-1)?.seq : undefined;
+  useEffect(() => {
+    if (newestDialogueSeq !== undefined && !stick.current) setNewMessages(true);
+  }, [newestDialogueSeq]);
   useLayoutEffect(() => {
     stick.current = true;
     setNewMessages(false);
@@ -417,7 +433,7 @@ export function ChatView({ data, act, setPage, openTask, fixedConversationId, ed
     submitting.current = true;
     if (dialogue) revealAll();
     setText('', target);
-    setBusy(true);
+    if (!dialogue || !activeRun) setBusy(true);
     stick.current = true;
     const result = await act(async () => {
       const queued = await rpc(

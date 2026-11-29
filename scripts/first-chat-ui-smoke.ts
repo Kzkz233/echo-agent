@@ -20,11 +20,12 @@ const provider = createServer(async (req, res) => {
   for await (const chunk of req) body += chunk;
   const input = JSON.parse(body);
   assert.equal(input.model, 'isolated-chat');
-  assert(input.tools?.some((tool: any) => tool.function?.name === 'echo_respond'));
+  const respond = input.tools?.find((tool: any) => tool.function?.name === 'echo_respond');
+  assert(respond?.function.parameters.properties.imageKey?.enum.includes('chatstick:hello'));
   replies++;
   const done = input.messages.some((message: any) => message.role === 'tool');
   const delta = done ? { role:'assistant' } : { role: 'assistant', tool_calls: [{ type: 'function', index: 0, id: 'delivery',
-    function: { name: 'echo_respond', arguments: JSON.stringify({ targetId:'core.chat', phase:'final', messages:[reply+'\n[ECHO_STICKER:hello]'] }) } }] };
+    function: { name: 'echo_respond', arguments: JSON.stringify({ targetId:'core.chat', phase:'final', messages:[reply], imageKey:'chatstick:hello' }) } }] };
   res.writeHead(200, { 'Content-Type':'text/event-stream' });
   res.end('data: '+JSON.stringify({ id:'test',choices:[{ index:0, delta, finish_reason: done ? 'stop' : 'tool_calls' }] })+'\n\ndata: [DONE]\n\n');
 });
@@ -91,6 +92,33 @@ try {
   await page.locator('.dialogue-bubble img.chatstick-image').first().evaluate(e=>(e as HTMLImageElement).decode());
   await page.screenshot({path:join(screenshots,'coda.png')});
   console.log('Both companions delivered their own greeting sticker in app chat');
+  // Replay the same working conversation with different delivery plans on load and on reconnect.
+  const conversationId = boot.conversations.find((c: any) => c.personaId === 'example-coda' && c.kind === 'main').id;
+  let targets = ['core.chat', 'fixture.external'];
+  const run = () => ({ id: 'fixture-activity', conversationId, source: 'human', state: 'running',
+    meta: { delivery: { targets: targets.map(id => ({ id, ready: true })) } } });
+  await page.route('**/rpc', async route => {
+    const req = route.request().postDataJSON();
+    if (req.method === 'runs.list' && req.params.conversationId === conversationId)
+      return route.fulfill({ json: { jsonrpc: '2.0', id: req.id, result: [run()] } });
+    return route.continue();
+  });
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new CustomEvent('echo-event', {
+    detail: { type: 'connection.ready', data: {} },
+  })));
+  await refresh();
+  const typing = page.locator('.dialogue-typing');
+  await typing.waitFor();
+  targets = ['fixture.external', 'avatar.bubble'];
+  await page.evaluate(r => window.dispatchEvent(new CustomEvent('echo-event', {
+    detail: { type: 'run.started', data: { run: r } },
+  })), run());
+  await typing.waitFor({ state: 'hidden' });
+  await Promise.all([responseFor('runs.list'), refresh()]);
+  await page.getByRole('button', { name: '发送消息', exact: true }).waitFor();
+  assert.equal(await typing.count(), 0);
+  await page.unroute('**/rpc');
+  console.log('Typing follows actual reply targets, including after reconnect');
   const role=added[0].id;
   const before=await rpc('persona.character.read',{id:role});
   await go('persona='+role+'&page=character');

@@ -200,6 +200,7 @@ export type GenerateRequest = {
     accepted: true; completedTargets?: string[]; remainingTargets?: string[];
   };
   replyTargets?: string[];
+  replyImageKeys?: string[];
   /** The caller permits ending this turn without delivering to any target. */
   allowSilence?: boolean;
 };

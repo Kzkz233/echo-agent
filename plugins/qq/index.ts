@@ -287,10 +287,10 @@ export class QQ {
           state: 'failed',
           receipt: { code: 'TEXT_REQUIRES_MORE_THAN_FIVE_REPLIES', retainedInHistory: true },
         };
-      if (input.replyTo && last + chunks.length > 5)
-        return { state: 'failed', receipt: { code: 'REPLY_SEQUENCE_BUDGET_EXHAUSTED' } };
+      if (last + chunks.length + Number(Boolean(input.image)) > 5)
+        return { state: 'failed', receipt: { code: input.replyTo ? 'REPLY_SEQUENCE_BUDGET_EXHAUSTED' : 'TEXT_AND_IMAGE_EXCEED_PACKET_BUDGET' } };
       const parts: Part[] = chunks.map((text, i) => ({ text, seq: last + i + 1, state: 'pending' }));
-      if (input.image && last + parts.length < 5)
+      if (input.image)
         parts.push({ text: '', media: true, seq: last + parts.length + 1, state: 'pending' });
       this.store.set(sequenceKey, last + parts.length);
       row = {

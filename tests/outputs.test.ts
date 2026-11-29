@@ -164,8 +164,21 @@ test('registered delivery styles and image support are applied independently per
     }
     assert.match(prompt, /core\.chat[^\n]*FIXTURE_CHAT_STYLE/);
     assert.match(prompt, /notifications\.inbox[^\n]*FIXTURE_INBOX_STYLE/);
-    for (const targetId of request.replyTargets ?? [])
-      request.respond?.({ targetId, phase: 'final', messages: ['For ' + targetId + '\n[ECHO_STICKER:hello]'] });
+    const imageKey = 'chatstick:hello';
+    const hasImages = request.replyTargets?.includes('avatar.bubble');
+    assert.deepEqual(request.replyImageKeys, hasImages ? [imageKey] : []);
+    for (const targetId of request.replyTargets ?? []) {
+      const messages = ['For ' + targetId, 'Second part', 'Third part'];
+      const reply = { targetId, phase: 'final' as const, messages, imageKey };
+      if (targetId === 'avatar.bubble') {
+        request.respond!(reply);
+        request.respond!(reply);
+        assert.throws(() => request.respond!({ ...reply, imageKey: undefined }), { code: 'reply_duplicate' });
+      } else {
+        assert.throws(() => request.respond!(reply), { code: 'reply_image_unavailable' });
+        request.respond!({ targetId, phase: 'final', messages });
+      }
+    }
     return { text: '' };
   };
   for (const selected of [['core.chat', 'notifications.inbox', 'avatar.bubble'], ['core.chat', 'notifications.inbox']]) {
@@ -175,7 +188,8 @@ test('registered delivery styles and image support are applied independently per
     assert.equal(run.state, 'succeeded', run.error ?? 'Synthetic turn failed');
     const replies = f.app.store.channelFinalsForRun(run);
     assert.deepEqual(replies.map((reply) => [reply.text, Boolean(reply.meta.image)]),
-      selected.map((id) => ['For ' + id, id === 'avatar.bubble']));
+      selected.map((id) => [['For ' + id, 'Second part', 'Third part'].join('\n\n'), id === 'avatar.bubble']));
+    assert(replies.every(reply => (reply.meta.replyParts as string[]).length === 3));
   }
 });
 

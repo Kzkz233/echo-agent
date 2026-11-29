@@ -177,15 +177,18 @@ export class PiBackend implements Backend {
     const finalTargets = new Set<string>();
     const hasDelivery = Boolean(request.respond && request.replyTargets?.length && request.toolPolicy !== 'none');
     let replyStarted = false, silenced = false;
-    if (request.respond && request.toolPolicy !== 'none')
+    if (request.respond && request.toolPolicy !== 'none') {
+      const base = replySubmission.omit({ imageKey: true });
+      const targets = request.replyTargets?.length ? base.extend({ targetId: z.enum(request.replyTargets) }) : base;
+      const schema = request.replyImageKeys?.length
+        ? targets.extend({ imageKey: z.enum(request.replyImageKeys).optional().describe(replySubmission.shape.imageKey.description!) })
+        : targets;
       tools.push({
         name: 'echo_respond', label: '提交回复',
         description: '向本轮授权的一个目标提交回复。每个目标每阶段只调用一次：先开场再继续处理时用 progress，最终完整正文用 final。分条发送须在同一次调用的 messages 数组中放入全部分段；final 后不能追加正文。',
-        parameters: z.toJSONSchema(request.replyTargets?.length
-          ? replySubmission.extend({ targetId: z.enum(request.replyTargets) })
-          : replySubmission, { io: 'input' }),
+        parameters: z.toJSONSchema(schema, { io: 'input' }),
         execute: async (_id: string, args: unknown) => {
-          const input = replySubmission.parse(args);
+          const input = schema.parse(args);
           if (silenced) throw new EchoError('reply_complete', '本轮已选择静默，不能再提交回复。');
           const receipt = request.respond!(input);
           replyStarted = true;
@@ -195,6 +198,7 @@ export class PiBackend implements Backend {
           };
         },
       });
+    }
     if (hasDelivery && request.allowSilence)
       tools.push({
         name: 'echo_silence', label: '保持安静',

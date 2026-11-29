@@ -10,6 +10,7 @@ export const channelTextMode = z.enum(['auto', 'combined']);
 export type ChannelTextMode = z.infer<typeof channelTextMode>;
 export const replySubmission = z.object({
   targetId: key,
+  imageKey: key.optional().describe('可选。随该目标的回复发送一张目录中的图片。'),
   phase: z.enum(['progress', 'final']).describe('每个目标每阶段只能提交一次。尚有正文待发送时用 progress；final 必须包含该目标的完整答复，提交后不能追加。'),
   title: z.string().trim().min(1).max(200).optional(),
   attachmentIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(4).optional(),

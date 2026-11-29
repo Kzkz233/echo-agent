@@ -297,7 +297,7 @@ test('official QQ gateway handles a synthetic C2C message and confirmed segments
     external: 'Fixture mobile prose', bubble: 'Fixture bubble prose',
   } });
   fake.responder = async (request) => {
-    request.respond!({ targetId: request.replyTargets![0], phase: 'final', messages: ['A short greeting.', 'Back to you!\n[ECHO_STICKER:here]'] });
+    request.respond!({ targetId: request.replyTargets![0], phase: 'final', messages: ['A short greeting.\n[ECHO_STICKER:here]', 'Back to you!'] });
     return { text: '' };
   };
   app.router.backends.set('api', fake);
@@ -383,6 +383,20 @@ test('official QQ gateway handles a synthetic C2C message and confirmed segments
   assert.deepEqual(sent.at(-1), {
     content: 'Hello again.\n\nTwo paragraphs, one message.', msg_type: 0, msg_id: 'inbound-two', msg_seq: 1,
   });
+  await app.plugins.enable('chatstick');
+  await app.registry.call('channels.bind', { ...binding, textMode: 'auto' }, internal);
+  fake.responder = async (request) => {
+    assert(request.replyImageKeys?.includes('chatstick:here'));
+    request.respond!({ targetId: destination, phase: 'final', messages: ['First', 'Second', 'Third'], imageKey: 'chatstick:here' });
+    return { text: '' };
+  };
+  socket!.send(JSON.stringify({ op: 0, t: 'C2C_MESSAGE_CREATE', s: 4, d: {
+    id: 'inbound-three', timestamp: new Date().toISOString(), content: 'Synthetic three-part reply',
+    author: { id: 'fixture-user', user_openid: 'fixture-user' },
+  } }));
+  await until(() => sent.some(part => part.msg_id === 'inbound-three' && part.media?.file_info === 'fixture-image'), 10000);
+  assert.deepEqual(sent.filter(part => part.msg_id === 'inbound-three').map(part => [part.msg_seq, part.content ?? part.media?.file_info]),
+    [[1, 'First'], [2, 'Second'], [3, 'Third'], [4, 'fixture-image']]);
   await app.plugins.disable('qq');
   assert(app.plugins.active.has('channels'));
   assert.equal(

@@ -18,8 +18,13 @@ const catalog = z.object({
 });
 type Entry = z.infer<typeof catalog> & { image: ReplyImage };
 const provider = 'chatstick.image';
-const marker = /(?:^|\n)[ \t]*\[ECHO_STICKER:([a-z][a-z0-9_-]{0,39})\][ \t]*$/;
-const markerLines = /^[ \t]*\[ECHO_STICKER:[^\r\n]*\][ \t]*\r?\n?/gm;
+// Historical transcripts can still contain the old control line in any submitted part.
+function legacySticker(messages: string[]) {
+  const keys: string[] = [];
+  const parts = messages.map(message => message.replace(/^[ \t]*\[ECHO_STICKER:([^\r\n\]]*)\][ \t]*(?:\r?\n|$)/gm,
+    (_line, key: string) => { keys.push(key); return ''; }).trim()).filter(Boolean);
+  return { parts, key: keys.length === 1 ? keys[0] : undefined };
+}
 const eligible = (source?: string) => !source || source === 'human' || source === 'care';
 const settings = z.object({ channels: z.record(id, z.boolean()).default({}) });
 const emptyContext = { 'chatstick.catalog': [], 'chatstick.targets': [] };
@@ -29,6 +34,11 @@ export function chatStickPlugin(store: Store, files: Files, router: Router): Plu
   const entries = (personaId: string) => store.documents<Entry>('chatstick')
     .filter((entry) => entry.personaId === personaId);
   const channels = (personaId: string) => settings.parse(characterSettings(store, personaId, 'chatstick', {})).channels;
+  function allowedTargets(personaId: string, source: string | undefined, targets: { id: string; supportsImages?: boolean }[]) {
+    if (!eligible(source) || !characterEnabled(store, personaId, 'chatstick')) return [];
+    const policy = channels(personaId);
+    return targets.filter(target => target.supportsImages && policy[target.id] !== false);
+  }
   const latestImage = (conversationId: string, targetId: string) => store.db.prepare(
     "SELECT json_extract(data,'$.meta.image.hash') hash FROM messages WHERE conversation_id=? AND json_extract(data,'$.role')='assistant' AND EXISTS (SELECT 1 FROM json_each(data,'$.meta.delivery.targets') WHERE json_extract(value,'$.id')=?) ORDER BY seq DESC LIMIT 1",
   ).get(conversationId, targetId)?.hash;
@@ -79,9 +89,7 @@ export function chatStickPlugin(store: Store, files: Files, router: Router): Plu
           { id: 'chatstick.targets', layer: 'turn', after: ['core.presentation'], label: '聊天表情渠道', worker: 'optional' },
         ],
         prepare: ({ conversation, source, replyStyles }) => {
-          if (!eligible(source)) return emptyContext;
-          const policy = channels(conversation.personaId);
-          const allowed = replyStyles?.filter((target) => target.supportsImages && policy[target.id] !== false) ?? [];
+          const allowed = allowedTargets(conversation.personaId, source, replyStyles ?? []);
           if (!allowed.length) return emptyContext;
           const available = entries(conversation.personaId).filter((entry) => entry.enabled);
           if (!available.length) return emptyContext;
@@ -89,28 +97,26 @@ export function chatStickPlugin(store: Store, files: Files, router: Router): Plu
           return { 'chatstick.catalog': [{ text: [
             '聊天表情可选。' + (preference ||
               '轻松交流时，贴合语境才选一张，避免连着重复；正式工作、审批和故障说明用文字。'),
-            '最多从以下目录选一张，只在回复末尾另起一行写 [ECHO_STICKER:编号]，由应用呈现。',
+            '要随回复发送表情，在 echo_respond 的 imageKey 填 chatstick:编号；messages 只放正文和分段。',
             ...available.map(({ key, label, meaning }) => JSON.stringify({ key, label, meaning })),
           ].join('\n') }], 'chatstick.targets': [{
             text: '本轮可使用聊天表情的投递目标只有 ' + allowed.map((target) => target.id).join('、') + '。',
           }] };
         },
       }, ctx.capabilities);
-      ctx.dispose(router.registerReplyDecorator((run, text, target) => {
-        const match = marker.exec(text.trimEnd());
-        if (!match) return { text: text.replace(markerLines, '') };
-        const body = text.slice(0, match.index).trimEnd();
-        if (/^\s*\[ECHO_STICKER:[^\r\n]*\]\s*$/m.test(body))
-          return { text: body.replace(markerLines, '').trimEnd() };
-        const personaId = store.conversation(run.conversationId)?.personaId;
-        if (!body || !personaId || !target?.supportsImages || !eligible(run.source) ||
-            !characterEnabled(store, personaId, 'chatstick') || channels(personaId)[target.id] === false)
-          return { text: body };
-        const entry = store.document<Entry>('chatstick', rowId(personaId, match[1]));
-        return {
-          text: body,
-          ...(entry?.enabled && entry.image.hash !== latestImage(run.conversationId, target.id) ? { image: entry.image } : {}),
-        };
+      ctx.dispose(router.replyImages.register('chatstick', {
+        keys(personaId, source, targets) {
+          return allowedTargets(personaId, source, targets).length
+            ? entries(personaId).filter(entry => entry.enabled).map(entry => entry.key) : [];
+        },
+        legacy: legacySticker,
+        resolve(run, target, key, explicit) {
+          const personaId = store.conversation(run.conversationId)?.personaId;
+          if (!personaId || !allowedTargets(personaId, run.source, [target]).length) return;
+          const entry = store.document<Entry>('chatstick', rowId(personaId, key));
+          if (entry?.enabled && (explicit || entry.image.hash !== latestImage(run.conversationId, target.id)))
+            return entry.image;
+        },
       }));
     },
   };

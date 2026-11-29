@@ -32,7 +32,7 @@ import {
   type ContextProvider,
   type ContextTurn,
 } from './context.ts';
-import type { ReplyImage } from '../contracts/index.ts';
+import { ReplyImageCatalog } from './reply-images.ts';
 import { compactConversation, eligibleHistory, conversationCompaction } from './compaction.ts';
 import { WorkSessions } from './work-sessions.ts';
 import { TaskResults } from './task-results.ts';
@@ -131,7 +131,7 @@ export class Router {
   private deliveryStages = new Set<(message: Message, run?: Run) => void>();
   resolveDelivery?: (id: string, plan: DeliveryPlan, signal: AbortSignal, localOnly?:boolean) => Promise<DeliveryPlan>;
   planLocalReply?: (id: string, bubble: boolean, signal: AbortSignal) => Promise<DeliveryPlan>;
-  private replyDecorator?: (run: Run, text: string, target?: DeliveryPlan['targets'][number]) => { text: string; image?: ReplyImage };
+  readonly replyImages = new ReplyImageCatalog();
   constructor(
     readonly store: Store,
     readonly events: Events,
@@ -675,15 +675,6 @@ export class Router {
     return () => { this.deliveryStages.delete(stage); };
   }
 
-  registerReplyDecorator(
-    decorate: (run: Run, text: string, target?: DeliveryPlan['targets'][number]) => { text: string; image?: ReplyImage },
-  ) {
-    invariant(!this.replyDecorator, 'reply_presentation', '回复呈现已注册。');
-    this.replyDecorator = decorate;
-    return () => {
-      if (this.replyDecorator === decorate) this.replyDecorator = undefined;
-    };
-  }
   resumeSubmissions() {
     for (const receipt of this.store
       .receipts()
@@ -785,6 +776,7 @@ export class Router {
           const target = (m.meta.delivery as DeliveryPlan | undefined)?.targets[0];
           const reply = m.role === 'assistant' && target && ['progress', 'final'].includes(String(m.meta.replyPhase))
             ? replySubmission.safeParse({ targetId: target.id, phase: m.meta.replyPhase,
+                ...(m.meta.replyImageKey ? { imageKey: m.meta.replyImageKey } : {}),
                 ...(m.meta.replyTitle ? { title: m.meta.replyTitle } : {}), ...(m.meta.replyAttachmentIds ? { attachmentIds: m.meta.replyAttachmentIds } : {}), messages: m.meta.replyParts ?? [m.text] })
             : undefined;
           return {
@@ -1353,6 +1345,7 @@ export class Router {
         completedTargets: targets.filter(target => submitted.has(target.id + ':final')).map(target => target.id),
         remainingTargets: targets.filter(target => !submitted.has(target.id + ':final')).map(target => target.id),
       });
+      const replyImageKeys = targets.length ? this.replyImages.keys(conversation.personaId, source, targets) : [];
       const respond = (value: ReplySubmission) => {
         combined.throwIfAborted();
         invariant(this.store.binding(conversation.id)?.epoch === run!.epoch, 'stale_epoch', '旧绑定结果不再投递。');
@@ -1364,16 +1357,18 @@ export class Router {
         const key = reply.targetId + ':' + reply.phase;
         const old = submitted.get(key);
         if (old) {
-          invariant(old.meta.replyTitle === reply.title && JSON.stringify(old.meta.replyAttachmentIds) === JSON.stringify(reply.attachmentIds) && JSON.stringify(old.meta.submittedParts) === JSON.stringify(reply.messages), 'reply_duplicate', '该目标已提交同阶段回复。');
+          invariant(old.meta.replyTitle === reply.title && old.meta.replyImageKey === reply.imageKey && JSON.stringify(old.meta.replyAttachmentIds) === JSON.stringify(reply.attachmentIds) && JSON.stringify(old.meta.submittedParts) === JSON.stringify(reply.messages), 'reply_duplicate', '该目标已提交同阶段回复。');
           return replyReceipt();
         }
+        invariant(!reply.imageKey || replyImageKeys.includes(reply.imageKey), 'reply_image_unavailable', '本轮没有提供该回复图片。');
         invariant(!submitted.has(reply.targetId + ':final'), 'reply_complete', '该目标已提交最终答复。');
         invariant(reply.messages.every((part) => part !== observationSilence), 'reply_control', '跳过信号应直接作为本轮结果。');
-        const message = this.store.transaction(() => this.recordReply(run!, reply.messages.join('\n\n'), {
+        const message = this.store.transaction(() => this.recordReply(run!, this.replyImages.render(run!, reply.messages, target, reply.imageKey), {
           delivery: { ...delivery, targets: [target] },
           replyPhase: reply.phase,
           ...(reply.title ? { replyTitle: reply.title } : {}),
           submittedParts: reply.messages,
+          ...(reply.imageKey ? { replyImageKey: reply.imageKey } : {}),
           ...(files.length ? { replyAttachmentIds: reply.attachmentIds, deliveredFiles: files } : {}),
         }));
         submitted.set(key, message);
@@ -1405,6 +1400,7 @@ export class Router {
             this.events.emit('run.metrics', { run });
           },
           ...(targets.length ? { respond, replyTargets: targets.map(({ id }) => id),
+            replyImageKeys,
             allowSilence: ['observation', 'care'].includes(source) } : {}),
           ...(['human', 'delegation', 'group', 'handoff', 'review', 'observation', 'care', 'trigger'].includes(source)
             ? {
@@ -1495,16 +1491,10 @@ export class Router {
   cancel(conversationId: string) {
     this.running.get(conversationId)?.abort();
   }
-  private recordReply(run: Run, text: string, meta: Record<string, unknown> = {}, decorated?: { text: string; image?: ReplyImage }) {
+  private recordReply(run: Run, reply: ReturnType<ReplyImageCatalog['render']>, meta: Record<string, unknown> = {}) {
     const taskResult = this.store.receipt('task-result.' + run.requestId);
     const target = (meta.delivery as DeliveryPlan | undefined)?.targets[0];
-    const reply = decorated ?? this.replyDecorator?.(run, text, target) ?? { text };
     invariant(reply.text.trim(), 'reply_empty', '回复正文为空。');
-    const submitted = meta.submittedParts as string[] | undefined;
-    const prefix = submitted && submitted.length > 1 ? submitted.slice(0, -1).join('\n\n') + '\n\n' : '';
-    const parts = submitted && (reply.text.startsWith(prefix)
-      ? [...submitted.slice(0, -1), reply.text.slice(prefix.length)].filter(Boolean)
-      : [reply.text]);
     const message = this.store.append(run.conversationId, 'assistant', run.source === 'human' ? 'chat' : run.source, reply.text, run.id, {
       ...(run.meta.delivery ? { delivery: run.meta.delivery } : {}),
       ...(run.meta.workSession ? { workSession: true } : {}),
@@ -1512,7 +1502,7 @@ export class Router {
       ...(run.meta.triggerKind ? { triggerKind: run.meta.triggerKind } : {}),
       ...(reply.image ? { image: reply.image } : {}),
       ...meta,
-      ...(parts?.length ? { replyParts: parts } : {}),
+      ...(meta.submittedParts ? { replyParts: reply.parts } : {}),
       messageContext: {
         time: new Date().toISOString(), timezone: configuredTimezone(this.store),
         sender: this.store.document<Persona>('personas', this.store.conversation(run.conversationId)!.personaId)?.name ?? 'assistant',
@@ -1531,7 +1521,7 @@ export class Router {
       invariant(targets.every(({ id }) => finished.has(id)), 'reply_incomplete', '模型未通过 echo_respond 完成所有渠道的回复。');
     }
     const final = finals.find((message) => (message.meta.delivery as DeliveryPlan).targets[0]?.id === 'core.chat') ?? finals.at(-1);
-    const decorated = final ? { text: final.text } : this.replyDecorator?.(run, result.text) ?? { text: result.text };
+    const decorated = final ? { text: final.text, parts: [final.text] } : this.replyImages.render(run, [result.text]);
     const answer = decorated.text.trim();
     const observationOutcome =
       run.source === 'observation'
@@ -1560,7 +1550,7 @@ export class Router {
     };
     this.store.transaction(() => {
       if (reply.trim() && !this.store.assistantForRun(run.id)) {
-        this.recordReply(completed, reply, {}, decorated);
+        this.recordReply(completed, decorated);
       }
       this.store.updateRun(completed);
       if (run.state === 'unknown') this.settleInputReceipt(completed);
