@@ -114,6 +114,12 @@ test('channel-origin input generates once, returns only to its source, and never
     { adapter: 'chat-test.channel', peer: 'owner', conversationId: c.id },
     internal,
   );
+  await app.plugins.enable('avatar');
+  const binding = app.channels.bindings()[0];
+  app.store.put('channel-bindings', binding.id, { ...binding, alsoBubble:true });
+  const adapters = (await app.registry.call('channels.list', {}, internal)).adapters;
+  assert(!adapters.some((a: any) => a.id === 'avatar.bubble'));
+  await assert.rejects(app.registry.call('channels.bind', {adapter:'avatar.bubble',peer:'local',conversationId:c.id},internal), /外部消息渠道/);
   const input = {
     adapter: 'chat-test.channel',
     peer: 'owner',
@@ -128,6 +134,7 @@ test('channel-origin input generates once, returns only to its source, and never
   ]);
   await until(() => presented === 1);
   assert.equal(fake.calls.length, 1);
+  assert.deepEqual(fake.calls[0].replyTargets, ['channels.binding.' + binding.id]);
     assert.equal(fake.calls[0].messages.at(-1)?.messageContext?.channel, 'Synthetic');
     assert.equal(fake.calls[0].messages.at(-1)?.messageContext?.sender, 'Fixture user');
     assert.equal(fake.calls[0].messages.at(-1)?.messageContext?.time, input.sentAt);

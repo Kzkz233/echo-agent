@@ -626,12 +626,12 @@ function App() {
     }
   }, []);
   const act = useCallback(
-    async (fn: () => Promise<any>, message = '已保存') => {
+    async (fn: () => Promise<any>, message = '已保存', refreshApp = true) => {
       try {
         setPending((n) => n + 1);
         setError('');
         const result = await fn();
-        await refresh().catch(() => setError(t('操作已完成，但页面刷新失败。请刷新后查看结果。')));
+        if (refreshApp) await refresh().catch(() => setError(t('操作已完成，但页面刷新失败。请刷新后查看结果。')));
         setNotice(message);
         return result ?? true;
       } catch (e) {

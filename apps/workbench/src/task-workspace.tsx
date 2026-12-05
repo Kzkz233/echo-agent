@@ -341,6 +341,7 @@ export function TaskWorkspace({ data, act, personaId, setPage, openTask, configu
                 >
                   <span>
                     <strong>{row.name}</strong>
+                    {row.item?.lastFailedExecutionAt && <small className="warning">{t('最近一次执行失败')} · <AppTime at={row.item.lastFailedExecutionAt}/></small>}
                     <small>
                       {t(row.typeName)}
                       {row.kind === 'worker' && (

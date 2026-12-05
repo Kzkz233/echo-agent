@@ -73,6 +73,7 @@ const item = z.object({
   state: z.enum(['running', 'paused', 'waiting', 'failed', 'completed', 'unavailable']),
   subject: z.string().optional(),
   suspendedByCharacter: z.boolean().optional(),
+  lastFailedExecutionAt: z.string().optional(),
   personaId: id.optional(),
   nextAt: z.number().optional(),
   lastAt: z.string().optional(),

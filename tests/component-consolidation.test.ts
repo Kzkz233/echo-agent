@@ -141,6 +141,31 @@ test('calendar rescheduling moves children across DST, checks revisions, support
   assert.equal(app.store.document<any>('agenda', child.id)?.date, '2026-03-11');
 });
 
+test('a selection moves by the grabbed day, deduplicates descendants and undoes as one edit', async t => {
+  const app = await setup(t, ['agenda']);
+  const save = (title: string, date: string, extra = {}) => app.agenda.save({ title, date, ...extra });
+  const root = save('Span','2026-11-10',{ dateEnd:'2026-11-12' });
+  const child = save('Child','2026-11-11',{ parentId:root.id });
+  const later = save('Later','2026-11-16');
+  const ref = (item: typeof root) => ({ id:item.id, revision:item.revision });
+  const request = { ...ref(root), fromDate:'2026-11-12', date:'2026-11-13',
+    selection:[ref(child),ref(later)], requestId:'move-set' };
+  await assert.rejects(app.registry.call('agenda.reschedule', {
+    ...request, selection:[ref(child),{ ...ref(later), revision:2 }]
+  },internal), /变化/);
+  assert.equal(app.store.document<any>('agenda',root.id).revision,1);
+  const receipt = await app.registry.call('agenda.reschedule',request,internal);
+  assert.deepEqual(await app.registry.call('agenda.reschedule',request,internal),receipt);
+  assert.equal(receipt.after.length,3);
+  for(const [item,date] of [[root,'2026-11-11'],[child,'2026-11-12'],[later,'2026-11-17']] as const){
+    const row = app.store.document<any>('agenda',item.id);
+    assert.equal(row.date,date);
+    assert.equal(row.revision,2);
+  }
+  await app.registry.call('agenda.undo',{changeId:receipt.id,requestId:'undo-set'},internal);
+  for(const item of [root,child,later]) assert.equal(app.store.document<any>('agenda',item.id).date,item.date);
+});
+
 test('agenda import preserves changed destination rows and completed history, remaps child IDs and cannot replay old reminders', async (t) => {
   const app = await setup(t, ['agenda']);
   const existing = app.agenda.save({ title: 'User edit', date: '2026-11-10', state: 'done' });

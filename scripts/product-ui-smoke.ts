@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 import { Application } from '../apps/server/application.ts';
 import { serve } from '../apps/server/http.ts';
 import { internal } from '../packages/kernel/registry.ts';
@@ -110,21 +110,20 @@ try {
   assert.equal(await fileConfirmation.inputValue(), 'allow');
   await page.screenshot({ path: join(project, 'test-results/product-role-editor.png') });
   await page.getByRole('button', { name: '通道与表达', exact: true }).click();
-  await page.getByRole('heading', { name: '添加通道绑定', exact: true }).waitFor();
+  await page.getByText('添加通道绑定', { exact: true }).click();
   assert.equal(await page.getByLabel('目标会话', { exact: true }).isDisabled(), true);
   await page.getByRole('combobox', { name: '通道类型' }).selectOption('qq.bot');
-  const alsoBubble = page.getByRole('checkbox', { name: '同时显示桌宠气泡' });
-  assert.equal(await alsoBubble.isChecked(), false);
+  assert.equal(await page.getByRole('checkbox', { name: '同时显示桌宠气泡' }).count(), 0);
+  assert.equal(await page.getByRole('combobox', { name:'通道类型' }).locator('option[value="avatar.bubble"]').count(), 0);
   await page.getByLabel('外部联系人（如 c2c:openid）', { exact: true }).fill('c2c:fixture-qq');
   await page.getByRole('button', { name: '保存绑定', exact: true }).click();
   const qqBinding = page.getByText('qq.bot · c2c:fixture-qq', { exact: true }).locator('..');
   await qqBinding.getByRole('button', { name: '编辑', exact: true }).click();
-  await alsoBubble.check();
   const savedBinding = page.waitForResponse(response => response.url().endsWith('/rpc') &&
     response.request().postDataJSON()?.method === 'channels.bind');
   await page.getByRole('button', { name: '保存绑定', exact: true }).click();
   await savedBinding;
-  assert.equal(app.channels.bindings().find((binding) => binding.peer === 'c2c:fixture-qq')?.alsoBubble, true);
+  assert(app.channels.bindings().some(binding => binding.peer === 'c2c:fixture-qq'));
   await page.screenshot({ path: join(project, 'test-results/product-role-channels.png') });
   await page.getByRole('button', { name: '工具与委派', exact: true }).click();
   const worker = page.locator('[data-role-feature="delegation"]');
@@ -137,7 +136,11 @@ try {
   assert(await inheritedMain.isChecked() && await inheritedMain.isDisabled());
   await page.getByRole('button', { name: '自动化任务', exact: true }).last().click();
   const task = page.locator('.task-configuration');
+  if (!await task.isVisible()) await page.getByRole('button', { name: /Watch fixture/ }).click();
+  await expect(task.locator('.task-model-preview')).toContainText('使用主会话模型');
+  await task.getByText('高级任务设置', { exact: true }).click();
   await task.getByLabel('视觉模型', { exact: true }).selectOption('main');
+  await expect(task.locator('.task-model-preview')).toContainText('fixture-language · Main language · 任务指定');
   await task.getByRole('checkbox', { name: '启用任务', exact: true }).check();
   await page.getByRole('button', { name: '伙伴功能', exact: true }).click();
   await page.getByRole('checkbox', { name: /实时观察/ }).uncheck();
@@ -170,6 +173,7 @@ try {
   await page.getByRole('button', { name: '新建任务', exact: true }).click();
   await page.locator('.task-type-grid button').filter({ hasText: '记忆整理' }).click();
   await page.getByLabel('任务名称', { exact: true }).fill('Short review');
+  await expect(page.locator('.task-model-preview').filter({hasText: '下次执行模型'}).last()).toContainText('fixture-language · Main language · 使用主会话模型');
   await page.getByRole('button', { name: '预览整理指引', exact: true }).click();
   await page.locator('.task-prompt-preview pre').waitFor();
   assert((await page.locator('.task-prompt-preview pre').innerText()).includes('Synthetic original persona'));
@@ -200,6 +204,7 @@ try {
   await settings.locator('[data-plugin="worker-dsh"]').click();
   await settings.getByRole('heading', { name: '执行配置', exact: true }).waitFor();
   assert.equal(await settings.locator('.service-card').count(), 1);
+  await settings.getByRole('checkbox', { name: '显示内置组件' }).check();
   await settings.locator('[data-plugin="clock"]').click();
   await settings.getByRole('heading', { name: '时钟', exact: true }).waitFor();
   assert.equal(await settings.locator('.plugin-details').getByRole('button', { name: '停用', exact: true }).count(), 0);
@@ -210,15 +215,14 @@ try {
   await settings.screenshot({ path: join(project, 'test-results/product-documents.png') });
   await settings.locator('nav [data-section="connections"]').click();
   await settings.getByRole('heading', { name: '模型服务', exact: true }).first().waitFor();
-  await settings.getByRole('tab', { name: '语义索引模型', exact: true }).click();
-  assert(!(await settings.locator('.service-workspace').innerText()).includes('fixture-language'));
-  await settings.getByRole('tab', { name: '重排模型', exact: true }).click();
-  assert(!(await settings.locator('.service-workspace').innerText()).includes('fixture-language'));
-  await settings.getByRole('tab', { name: '语言与视觉模型', exact: true }).click();
-  assert.equal(await settings.locator('[data-inference-tab]').count(), 0);
-  assert.equal(await settings.getByLabel('接入器', { exact: true }).count(), 0);
-  assert(!(await settings.locator('.service-workspace').innerText()).includes('fixture-worker'));
+  for (const filter of ['语义索引模型','重排模型']) {
+    await settings.getByRole('button', { name: filter, exact: true }).click();
+    await expect(settings.locator('.model-services-overview')).not.toContainText('Main language');
+  }
+  await settings.getByRole('button', { name: '语言与视觉模型', exact: true }).click();
+  await expect(settings.locator('.model-services-overview')).not.toContainText('DSH task');
   await settings.getByRole('button', { name: '添加服务', exact: true }).click();
+  await settings.getByRole('button', { name: '其他接入器', exact: true }).click();
   await settings.getByLabel('服务名称', { exact: true }).fill('Local fixture');
   await settings.getByLabel('API Base URL', { exact: true }).fill(endpoint);
   await settings.getByRole('button', { name: '保存服务', exact: true }).click();

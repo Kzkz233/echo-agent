@@ -163,7 +163,7 @@ export class WorkSessions {
         source: 'delegation', input: input.messages.at(-1)?.text ?? '', createdAt: new Date().toISOString(),
         meta: { workSession: true, inferenceTask: input.task, contextLimit: profile.modelOptions.contextWindowTokens,
           contextWindowKind: 'model', reasoning: input.reasoning,
-          ...(input.taskModel ? { taskModel: { ...input.taskModel, model: profile.model } } : {}) } };
+          taskModel: this.router.modelReceipt(profile, input.taskModel?.source ?? 'binding') } };
       store.createRun(run);
       store.put('work-sessions', row.id, { ...store.document<WorkSession>('work-sessions', row.id)!, runId: run.id });
       // Images remain transient. Persist text and image counts, never screenshot data.

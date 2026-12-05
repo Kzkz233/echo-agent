@@ -30,6 +30,8 @@ try {
   const errors: string[] = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto('http://127.0.0.1:' + http.port + '/?window=settings&page=general#token=' + http.token);
+  const openProxy = () => page.locator('summary').filter({ hasText: /^网络代理/ }).click();
+  await openProxy();
   const mode = page.getByRole('combobox', {name:'模型连接方式', exact:true});
   await expect(mode).toBeEnabled();
   await expect(mode).toHaveValue('system');
@@ -42,6 +44,7 @@ try {
   await save.click();
   await expect(page.getByText('已保存，下次请求生效。')).toBeVisible();
   await page.reload();
+  await openProxy();
   await expect(mode).toHaveValue('manual');
   await expect(address).toHaveValue('http://127.0.0.1:18900');
   await page.getByRole('button',{name:'测试连接',exact:true}).click();
@@ -60,8 +63,8 @@ try {
   // Re-enter General in a desktop-shaped test window. The system registry is
   // covered separately by a native fixture using a temporary registry subtree.
   await page.goto('http://127.0.0.1:' + http.port + '/?window=settings&page=general#token=' + http.token);
-  await expect(page.getByRole('combobox', {name:'模型连接方式',exact:true})).toBeEnabled();
-  await page.locator('[data-section="appearance"]').click();
+  const navigation = page.getByRole('navigation', { name: '主导航' });
+  await navigation.getByRole('button', { name: '外观与语言', exact: true }).click();
   let startupState = 'off';
   const writes:boolean[] = [];
   await page.exposeFunction('startupFixture', (op:string,args?:{enabled?:boolean}) => {
@@ -73,7 +76,7 @@ try {
     return startupState;
   });
   await page.evaluate(() => { (window as any).__TAURI_INTERNALS__ = {invoke:(window as any).startupFixture}; });
-  await page.locator('[data-section="general"]').click();
+  await navigation.getByRole('button', { name: '常规', exact: true }).click();
   const startup=page.getByRole('checkbox',{name:'登录 Windows 后启动 Echo'});
   await expect(startup).toBeEnabled(); await expect(startup).not.toBeChecked();
   assert.deepEqual(writes,[]);

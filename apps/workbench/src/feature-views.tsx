@@ -161,6 +161,8 @@ function UtilityPage({ page, data, act, personaId, setPage, embedded = false }: 
                         onChange={(e) => set('adapter', e.target.value)}
                       >
                         <option value="">{t('Choose an adapter')}</option>
+                        {form.adapter && !rows.adapters?.some((a: any) => a.id === form.adapter && a.state === 'active') &&
+                          <option value={form.adapter} disabled>{form.adapter}</option>}
                         {rows.adapters
                           ?.filter((a: any) => a.state === 'active')
                           .map((a: any) => (
@@ -172,7 +174,7 @@ function UtilityPage({ page, data, act, personaId, setPage, embedded = false }: 
                     </label>
                     {text(
                       'peer',
-                      t('External peer (QQ: c2c:openid or group:openid; desktop: local)'),
+                      t('External contact (QQ: c2c:openid or group:openid)'),
                     )}
                     <label className="field">
                       <span>{t('目标会话')}</span>
@@ -190,14 +192,6 @@ function UtilityPage({ page, data, act, personaId, setPage, embedded = false }: 
                         ))}
                       </select>
                     </label>
-                    <label className="toggle-field">
-                      <span>{t('Also show replies in a bubble')}</span>
-                      <input
-                        type="checkbox"
-                        checked={form.alsoBubble ?? false}
-                        onChange={(e) => set('alsoBubble', e.target.checked)}
-                      />
-                    </label>
                     <p className="muted">{t('自动化消息的输出位置在各任务中设置。')}</p>
                     <Button
                       disabled={busy || !form.adapter || !form.peer || !targetConversation}
@@ -208,9 +202,6 @@ function UtilityPage({ page, data, act, personaId, setPage, embedded = false }: 
                             adapter: form.adapter,
                             peer: form.peer,
                             conversationId: targetConversation,
-                            alsoBubble: form.alsoBubble ?? false,
-                            automaticSources: form.automaticSources ?? [],
-                            automaticTriggerKinds: form.automaticTriggerKinds ?? [],
                             enabled: true,
                           });
                           setForm({});

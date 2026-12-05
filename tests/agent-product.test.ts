@@ -135,6 +135,8 @@ test('legacy task routes become visible task settings, preserving explicit overr
     ['inherited', 'old-review', 'Keep this prompt'], ['specified', 'explicit', 'Keep this prompt'],
   ]);
   assert.equal(app.observations.config('observe').visionProfileId, 'old-vision');
+  const references = await app.registry.call('inference.references', { id: 'old-vision' }, internal);
+  assert(references.some((r: any) => r.kind === 'task' && r.id === 'observation.tasks:observe'));
   assert.deepEqual(app.store.document<any>('characters', 'legacy-role').routes, { [inferenceTasks.query]: 'test' });
   await app.router.inference.refresh();
   await app.router.bind(role.mainConversationId, 'text-main', new AbortController().signal);

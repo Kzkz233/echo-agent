@@ -36,6 +36,10 @@ type Receipt = {
 };
 const isLocalTarget = (id:string) => id === 'core.chat' || id === 'avatar.bubble';
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export function defaultOutputTargets(targets: DeliveryPlan['targets'], source: string, bubble = false, sources = [source]) {
+  return targets.filter(target => target.id === 'core.chat' || (bubble && target.id === 'avatar.bubble') ||
+    target.legacySources.includes('*') || sources.some(s => target.legacySources.includes(s))).map(target => target.id);
+}
 function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     void work.catch(() => {});
@@ -158,7 +162,7 @@ export class Deliveries {
     );
   }
   async catalog(conversationId: string, signal = this.life.signal, draftPersonaId?: string,
-    options: { isReply?: boolean; providers?: Set<string> } = {}) {
+    options: { isReply?: boolean; providers?: Set<string>; requireComplete?: boolean } = {}) {
     const conversation = this.store.conversation(conversationId);
     invariant(conversation || draftPersonaId, 'missing_conversation', '会话不存在。');
     const result = await Promise.allSettled(
@@ -191,6 +195,7 @@ export class Deliveries {
         }),
     );
     signal.throwIfAborted();
+    if (options.requireComplete && result.some(row => row.status === 'rejected')) throw Error('输出目录尚未就绪。');
     const targets = result.flatMap((item) => (item.status === 'fulfilled' ? item.value : []));
     if (conversation && !options.providers && this.store.conversation(conversationId)?.personaId === conversation.personaId) {
       // A task may start before a selected provider registers after restart. Remember
@@ -226,19 +231,7 @@ export class Deliveries {
     const available = await this.catalog(conversationId, signal, undefined, {isReply:Boolean(options.replyTo)});
     const directory = this.store.document<RecipientDirectory>('output-recipients', conversationId);
     const known = directory?.personaId === conversation.personaId ? directory.targets : [];
-    const ids =
-      selected ??
-      available
-        .filter(
-          (t) =>
-            t.id === 'core.chat' ||
-            (options.bubble && t.id === 'avatar.bubble') ||
-            (options.legacySources ?? [source]).some((source) =>
-              t.legacySources.includes(source),
-            ) ||
-            t.legacySources.includes('*'),
-        )
-        .map((t) => t.id);
+    const ids = selected ?? defaultOutputTargets(available, source, options.bubble, options.legacySources);
     return deliveryPlan.parse({
       source,
       audience: { conversationId, personaId: conversation.personaId },

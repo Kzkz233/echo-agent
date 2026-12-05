@@ -298,10 +298,11 @@ export class InferenceCatalog {
   }
   private catalogKey(profile: Profile) {
     const { reasoningSupport: _support, ...configuration } = profile;
-    // Key by connection settings and requested model; never reuse facts after an
-    // endpoint, credential reference, protocol, host command or plugin changes.
-    const connection = this.connections().find((item) => item.id === profile.connectionId);
-    const provider = this.adapter(profile.adapterId!).modelCatalogProvider;
+    // Directory providers can share a listing across all models on one connection.
+    // Native or plugin catalogs can still depend on the requested model.
+    const connection = profile.connectionId ? this.store.document<Connection>('connections', profile.connectionId) : undefined;
+    const adapter = this.adapter(profile.adapterId!);
+    const provider = adapter.modelCatalogProvider;
     return (
       'inference.catalog.' +
       createHash('sha256')
@@ -312,7 +313,7 @@ export class InferenceCatalog {
             instance: provider
               ? this.capabilities.instanceKey('core.inference.models@1', provider)
               : undefined,
-            model: profile.model,
+            ...(adapter.modelCatalogScope === 'connection' && connection ? {} : { model: profile.model }),
             ...(connection ? {} : { configuration }),
           }),
         )
@@ -398,6 +399,9 @@ export class InferenceCatalog {
     if (requested === 'inherit') return profile;
     const declared = effectiveReasoning(profile);
     if (declared?.source === 'manual') return { ...profile, reasoningSupport: declared };
+    // A configured API model can generate even when its endpoint has no catalog.
+    if (this.adapter(profile.adapterId!).family === 'api')
+      return { ...profile, reasoningSupport: this.cachedReasoning(profile) };
     try {
       const rows = await this.discover(profile, false, signal);
       const listing = rows.find(row => row.id === profile.model);
@@ -549,6 +553,17 @@ export class InferenceCatalog {
       );
     }
     const old = this.store.document<Connection>('connections', value.id);
+    const groupId = value.serviceId ?? value.id;
+    const peers = this.connections().filter(c => c.id !== value.id && (c.serviceId ?? c.id) === groupId);
+    invariant(!old || old.serviceId === value.serviceId, 'service_group_changed', '接口所属服务已改变。');
+    if (value.serviceId || peers.length) {
+      invariant(!value.serviceId || old || peers.length, 'missing_connection', '所属服务不存在。');
+      invariant(adapter.family === 'api' && peers.every(c => c.adapterId === value.adapterId &&
+        new URL(String(c.config.endpoint)).origin === new URL(String(value.config.endpoint)).origin),
+        'service_origin_changed', '同一服务的接口应使用相同站点。其他站点请添加独立服务。');
+      invariant(!peers.some(c => c.config.protocol === value.config.protocol && c.config.endpoint === value.config.endpoint),
+        'duplicate_interface', '此服务已配置相同地址和协议的接口。');
+    }
     const bound = this.models().filter((p) => p.connectionId === value.id);
     invariant(
       value.config.protocol !== 'anthropic-messages' ||

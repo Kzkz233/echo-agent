@@ -1,6 +1,7 @@
 import type { Model, ProviderStreams, SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { invariant, type GenerationProtocol, type Profile } from '../contracts/index.ts';
 import { effectiveReasoning, selectedReasoning } from './model-metadata.ts';
+import { withResponsesReplay } from './responses-replay.ts';
 
 /** Normalize replay artifacts on the Responses wire without editing the durable transcript. */
 export function responsesInputPayload(payload: unknown): unknown {
@@ -89,6 +90,26 @@ export function outputTokensField(profile: Profile): 'max_tokens' | 'max_complet
       : 'max_tokens';
 }
 
+export function thinking(profile: Profile, override?: string) {
+  if (profile.reasoningStyle === 'none') return {};
+  profile = { ...profile, reasoningSupport: effectiveReasoning(profile, profile.reasoningSupport) };
+  const { effort } = selectedReasoning(profile, override);
+  const style =
+    profile.reasoningStyle === 'auto'
+      ? (profile.reasoningSupport?.style ?? 'effort')
+      : profile.reasoningStyle;
+  if (!effort || style === 'none') return {};
+  if (style === 'enable_thinking') return { enable_thinking: effort !== 'off' };
+  if (style === 'chat_template')
+    return { chat_template_kwargs: { enable_thinking: effort !== 'off' } };
+  if (style === 'deepseek')
+    return {
+      thinking: { type: effort === 'off' ? 'disabled' : 'enabled' },
+      ...(effort === 'off' ? {} : { reasoning_effort: effort }),
+    };
+  const wire = profile.reasoningSupport?.wireValues?.[effort];
+  return wire === null ? {} : { reasoning_effort: wire ?? (effort === 'off' ? 'none' : effort) };
+}
 export async function modelProtocol(profile: Profile, override?: string) {
   const api = profile.protocol;
   endpoint(profile, '');
@@ -96,7 +117,7 @@ export async function modelProtocol(profile: Profile, override?: string) {
     'openai-completions': async () =>
       (await import('@earendil-works/pi-ai/api/openai-completions.lazy')).openAICompletionsApi(),
     'openai-responses': async () =>
-      (await import('@earendil-works/pi-ai/api/openai-responses.lazy')).openAIResponsesApi(),
+      withResponsesReplay((await import('@earendil-works/pi-ai/api/openai-responses.lazy')).openAIResponsesApi()),
     'anthropic-messages': async () =>
       (await import('@earendil-works/pi-ai/api/anthropic-messages.lazy')).anthropicMessagesApi(),
   };
@@ -153,6 +174,10 @@ export async function modelProtocol(profile: Profile, override?: string) {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
   const onPayload: SimpleStreamOptions['onPayload'] = (payload) => {
+    if (api === 'openai-completions') {
+      const { reasoning_effort: _sdkEffort, ...body } = payload as Record<string, unknown>;
+      return { ...body, ...thinking(profile, override) };
+    }
     if (api === 'openai-responses') payload = responsesInputPayload(payload);
     if (
       api === 'openai-responses' &&

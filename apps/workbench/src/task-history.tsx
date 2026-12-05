@@ -1,3 +1,4 @@
+import { TaskModelDetails } from './task-model-details.tsx';
 import { AppTime } from './message-time.tsx';
 import { useEffect, useState } from 'react';
 import { rpc } from './client.ts';
@@ -32,6 +33,8 @@ function ResultDetails({ result, act, resumed = false }: { result: any; act: any
   return <details className="card">
     <summary><AppTime at={result.createdAt}/> · {resumed && <>{t('从断点续跑')} · </>}<ResultStatus result={result}/></summary>
     <p className="readable-pre">{result.text}</p>
+    {result.executionModel && <p><TaskModelDetails model={result.executionModel}/></p>}
+    {result.handoffModel && <p><TaskModelDetails model={result.handoffModel} label="接棒模型"/></p>}
     {result.executionFailure && <FailurePanel failure={result.executionFailure}/>}
     {result.handoffFailure && <FailurePanel failure={result.handoffFailure}/>}
     {result.outputs.map((out: any) => <OutputRecord key={out.id} row={out} act={act}/>)}
@@ -53,7 +56,7 @@ export function TaskHistory({
   personaId?: string;
   act: any;
 }) {
-  const [history, setHistory] = useState<{ results: any[]; otherOutputs: any[]; occurrences?: any[] }>();
+  const [history, setHistory] = useState<{ results: any[]; otherOutputs: any[]; failures?: { id: string; at: string; failure: import('../../../packages/contracts/task-failure.ts').TaskFailure }[]; occurrences?: any[] }>();
   const [issue, setIssue] = useState('');
   useEffect(() => {
     let sequence = 0,
@@ -106,7 +109,14 @@ export function TaskHistory({
       <h2>{t('结果与投递')}</h2>
       {issue && <p role="alert">{issue}</p>}
       {!issue && !history && <p>{t('正在打开…')}</p>}
-      {history && !occurrences.length && !history.results.length && !history.otherOutputs.length && <p className="muted">{t('暂无记录')}</p>}
+      {history && !occurrences.length && !history.results.length && !history.otherOutputs.length && !history.failures?.length && <p className="muted">{t('暂无记录')}</p>}
+      {!!history?.failures?.length && <details open className="card">
+        <summary>{t('执行失败')} · {history.failures.length}</summary>
+        {history.failures.map(run => <details key={run.id} className="card">
+          <summary><AppTime at={run.at} detail/> · {run.failure.model} · {run.failure.error}</summary>
+          <FailurePanel failure={run.failure}/>
+        </details>)}
+      </details>}
       {occurrences.map(row => {
         const results = byRun.get(groupKey(row)) ?? [];
         return <details className="card" key={JSON.stringify([row.personaId,row.scheduled,row.source])}>

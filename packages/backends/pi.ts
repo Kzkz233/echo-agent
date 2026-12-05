@@ -10,7 +10,8 @@ import {
 import type { Registry } from '../kernel/registry.ts';
 import type { AgentPrincipal } from '../contracts/index.ts';
 import type { SecretResolver } from './api.ts';
-import { ApiBackend, thinking } from './api.ts';
+import { ApiBackend } from './api.ts';
+import { reasoningReplayIssue, reasoningReplayRejected } from './responses-replay.ts';
 import { modelApiKey, modelProtocol } from './protocol.ts';
 import { availablePiTools, nativePiTools } from './pi-tools.ts';
 import { piEvent } from './execution-events.ts';
@@ -418,13 +419,7 @@ export class PiBackend implements Backend {
           },
           maxTokens: request.profile.maxOutputTokens,
           onPayload: async (payload) => {
-            let prepared: unknown;
-            if (model.api !== 'openai-completions') prepared = await onPayload(payload, model);
-            else {
-              const clean = { ...(payload as Record<string, unknown>) };
-              delete clean.reasoning_effort;
-              prepared = { ...clean, ...thinking(request.profile, request.reasoning) };
-            }
+            let prepared = await onPayload(payload, model);
             // A channel reply is a tool action, not ordinary assistant text.
             // Enforce that from the first request, while still allowing all
             // authorized work tools. No corrective generation or auto-forward.
@@ -580,6 +575,8 @@ export class PiBackend implements Backend {
       const result: any = [...agent.state.messages].reverse().find((m) => m.role === 'assistant');
       if (!result || result.stopReason === 'error' || result.stopReason === 'aborted') {
         recordFailure();
+        if (!timedOut && reasoningReplayRejected(result?.errorMessage ?? ''))
+          throw new EchoError('provider_reasoning_replay', reasoningReplayIssue, mutationPossible);
         let detail = String(result?.errorMessage ?? '').slice(0, 500);
         if (key) detail = detail.replaceAll(key, '[redacted]');
         if (transportIssue) detail += ' [' + transportIssue + ']';

@@ -513,6 +513,7 @@ export class Delegations {
         {
           id: task.id,
           profileId: task.profileId,
+          taskModel: this.router.modelReceipt(this.router.profile(task.profileId), task.template.modelSource ?? 'binding'),
           requestId: task.id + '.attempt.' + task.attempt,
           text,
           ...(task.attachmentIds?.length ? { attachmentIds: await this.router.attachments.shareInputs(task.attachmentIds, task.conversationId, task.workerConversationId, task.template.write) } : {}),

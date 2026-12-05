@@ -18,6 +18,7 @@ import { TaskField, TaskFieldGroups } from './automation-view.tsx';
 import { RolePluginTools, grantAction } from './role-plugin-tools.tsx';
 import { EchoToolSettings, PermissionSettings, SubtaskApprovalSettings } from './host-interactions.tsx';
 import { ReasoningSelect } from './reasoning-select.tsx';
+import { TaskModelPreview } from './task-model-details.tsx';
 import { ModelChoice } from './model-choice.tsx';
 import { modelEligible } from './model-eligibility.ts';
 import { inferenceTasks } from '../../../packages/contracts/inference.ts';
@@ -685,6 +686,8 @@ export function CharacterWizard({
               />
               {t('启用任务')}
             </label>
+            <TaskModelPreview fields={type.fields} settings={task.settings} data={data}
+              personaId={draft.persona.id} main={draft.profileId} routes={draft.routes} policy={draft.configurations.delegation ?? {}} />
             <TaskFieldGroups fields={type.fields.filter(
                 (f: any) => !['personaId', 'conversationId', 'reportConversationId'].includes(f.key),
               )} render={f => (

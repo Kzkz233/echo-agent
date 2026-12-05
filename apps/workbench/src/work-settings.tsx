@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { rpc } from './client.ts';
 import { t } from './i18n.ts';
+import { workerModelChoice } from '../../../packages/contracts/task-model.ts';
 import { ModelChoice } from './model-choice.tsx';
 import { ReasoningSelect } from './reasoning-select.tsx';
 
@@ -82,16 +83,18 @@ export function WorkExecutionSettings({ personaId, initialPolicy, mainProfileId,
     return () => { alive = false; };
   }, [personaId, JSON.stringify(initialPolicy), JSON.stringify(features)]);
   const main = mainProfileId || models?.defaults?.[personaId ?? '']?.main;
+  const executionModel = workerModelChoice(value.profileId, main, policy).profileId;
   return <details className="setup-capability">
     <summary>{t('执行设置')}</summary>
     {issue && <p className="warning">{issue}</p>}
     <ModelChoice executor label="子任务执行器" personaId={personaId} value={value.profileId ?? ''}
       disabled={policy?.selectionMode === 'fixed'}
-      inheritValue={policy?.selectionMode === 'fixed' ? policy.fixedProfileId || main : main}
+      inheritLabel={policy?.selectionMode === 'fixed' && policy.fixedProfileId ? '伙伴委派设置' : '使用主会话模型'}
+      inheritValue={workerModelChoice(undefined, main, policy).profileId}
       data={models && { profiles: models.profiles.filter((model: any) => model.id === main ||
         policy?.allowedProfileIds?.includes(model.id)), inference: models }}
       onChange={profileId => onChange({ ...value, profileId: profileId || undefined })} />
-    <ReasoningSelect value={value.reasoning ?? 'inherit'} personaId={personaId} profileId={value.profileId || main}
+    <ReasoningSelect value={value.reasoning ?? 'inherit'} personaId={personaId} profileId={executionModel}
       onChange={reasoning => onChange({ ...value, reasoning })} />
     <label className="field"><span>{t('工作目录')}</span>
       <select value={value.projectDirectory ?? ''} onChange={event => onChange({ ...value, projectDirectory: event.target.value || undefined })}>
@@ -133,6 +136,6 @@ export function WorkExecutionSettings({ personaId, initialPolicy, mainProfileId,
           }} />{t(toolLabels[permission] ?? permission.split('.')[0])} · {t(permission.endsWith('.read') ? '读取' : permission.endsWith('.write') ? '修改' : '调用')}
       </label>)}
     </fieldset>
-    <WorkContextSettings personaId={personaId} profileId={value.profileId || main} features={features} value={value} onChange={onChange} />
+    <WorkContextSettings personaId={personaId} profileId={executionModel} features={features} value={value} onChange={onChange} />
   </details>;
 }

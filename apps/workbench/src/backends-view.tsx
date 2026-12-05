@@ -1,3 +1,4 @@
+import { AppTime } from './message-time.tsx';
 import { QuickModel } from './quick-model.tsx';
 import { CredentialInput } from './credential-input.tsx';
 import { openCodexLogin } from './account-login.ts';
@@ -28,6 +29,63 @@ import {
   type ModelProfile,
   type Connection,
 } from '../../../packages/contracts/inference.ts';
+type GenerationCheck = {
+  at: string; model: string; protocol: string; toolCall: boolean; continued: boolean;
+  textReceived: boolean; note?: string; error?: string;
+  reasoningRequest?: { sent: boolean; fields: string[]; accepted: boolean };
+  image?: { ok: boolean; error?: string };
+};
+function ModelGenerationCheck({ model, connection, changed }: {
+  model: ModelProfile; connection: Connection; changed: boolean;
+}) {
+  const [last, setLast] = useState<{ current: boolean; result: GenerationCheck } | null>();
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState('');
+  const revision = JSON.stringify([model, connection]);
+  const serial = useRef(0);
+  useEffect(() => {
+    const ticket = ++serial.current;
+    setLast(null); setBusy(false); setIssue('');
+    if (!changed) void rpc<typeof last>('profiles.lastGenerationTest', { id: model.id })
+      .then(saved => { if (ticket === serial.current) setLast(saved); })
+      .catch(error => { if (ticket === serial.current) setIssue(error.message); });
+    return () => { serial.current++; };
+  }, [revision, changed]);
+  const test = async () => {
+    const ticket = ++serial.current;
+    setBusy(true); setIssue('');
+    try {
+      const result = await rpc<GenerationCheck>('profiles.testGeneration', { id: model.id });
+      if (ticket === serial.current) setLast({ current: true, result });
+    } catch (error) {
+      if (ticket === serial.current) setIssue((error as Error).message);
+    } finally {
+      if (ticket === serial.current) setBusy(false);
+    }
+  };
+  return <div className="model-probe">
+    <div className="row wrap"><Button secondary disabled={changed || busy} onClick={() => void test()}>
+      {t(busy ? '正在测试伙伴对话…' : '测试伙伴对话')}</Button>
+      <small>{t(changed ? '保存模型后可测试当前配置。' : '使用测试对话，最多两次模型请求。支持图片的配置另测一张合成图，按服务计费。')}</small>
+    </div>
+    {issue && <small role="alert">{issue}</small>}
+    {!changed && last && <div role="status">
+      <small>{t(last.current ? '上次测试' : '以前配置的测试')} · <AppTime at={last.result.at} detail /> · {last.result.model} · {last.result.protocol}</small>
+      <p>{[t(last.result.textReceived ? '已收到正文' : '未收到正文'),
+        t(last.result.toolCall ? '已调用测试工具' : '本次未验证工具调用'),
+        last.result.toolCall && t(last.result.continued ? '工具返回后已继续回答' : '工具返回后未完成回复')].filter(Boolean).join(' · ')}</p>
+      {last.result.reasoningRequest && <p>{t('思考参数')} · {last.result.reasoningRequest.fields.length
+        ? <>{last.result.reasoningRequest.fields.join(', ')} · {t(last.result.reasoningRequest.accepted ? '带参数请求成功' : '未验证成功')}</>
+        : t(last.result.reasoningRequest.sent ? '本次请求未携带思考参数' : '未发送请求')}</p>}
+      {!last.result.reasoningRequest && <small>{t('旧测试未记录思考参数')}</small>}
+      {last.result.image ? <p className={last.result.image.ok ? '' : 'warning'}>{t('图像输入')} · {last.result.image.ok
+        ? t('测试图识别正确') : t(last.result.image.error || '图像测试失败')}</p>
+        : model.generation.inputs.includes('image') && <p>{t('图像输入')} · {t('未验证')}</p>}
+      {last.result.note && <small>{t(last.result.note)}</small>}
+      {last.result.error && <small className="warning">{t(last.result.error)}</small>}
+    </div>}
+  </div>;
+}
 const modalities = { text: '文本', image: '图像', audio: '音频', video: '视频' };
 const defaults = (schema: any) => {
   try {
@@ -91,7 +149,7 @@ function BackendServices({
   act,
   owner = 'core',
   purpose = 'generation',
-  embedded = false,
+  embedded = false, initialConnectionId, initialModelId, newService = false, addModel = false,
 }: any) {
   const allAdapters = data.inference.adapters;
   const accepts = (adapter: any) =>
@@ -102,12 +160,15 @@ function BackendServices({
         : purpose === 'reranking'
           ? !!adapter.reranking?.length
           : owner === 'core'
-            ? adapter.owner === 'core' && !adapter.workerOnly
+            ? !!adapter.generation.length && !adapter.workerOnly
             : adapter.owner === owner;
   const selectedAdapters = allAdapters.filter(accepts);
+  const targetConnection = initialConnectionId ?? data.inference.models.find((m: ModelProfile) => m.id === initialModelId)?.connectionId;
+  const initial = data.connections.find((c: Connection) => c.id === targetConnection);
+  const groupId = initial && (initial.serviceId ?? initial.id);
   const visibleConnections = data.connections.filter((connection: any) => {
     const adapter = selectedAdapters.find((adapter: any) => adapter.id === connection.adapterId);
-    return adapter && connectionForPurpose(connection, adapter, data.inference.models, purpose);
+    return (!groupId || (connection.serviceId ?? connection.id) === groupId) && adapter && (connection.id === initialConnectionId || connectionForPurpose(connection, adapter, data.inference.models, purpose));
   });
   const visibleModels = data.inference.models.filter(
     (model: ModelProfile) =>
@@ -175,10 +236,12 @@ function BackendServices({
       options: a ? defaults(a.modelSchema) : {},
     });
   };
-  const [tab, setTab] = useState('connections'),
+  const [firstConnection] = useState<Connection>(() => newService ? createConnection() : initial ?? connections[0] ?? createConnection());
+  const firstModel = models.find(m => m.id === initialModelId) ?? models.find(m => m.connectionId === firstConnection.id);
+  const [tab, setTab] = useState(addModel || initialModelId && firstModel ? 'models' : 'connections'),
     [references, setReferences] = useState<{ id: string; kind: string; label: string }[]>([]),
-    [connection, setConnection] = useState<Connection>(connections[0] ?? createConnection()),
-    [model, setModel] = useState<ModelProfile>(models[0] ?? createModel()),
+    [connection, setConnection] = useState<Connection>(firstConnection),
+    [model, setModel] = useState<ModelProfile>(() => addModel ? createModel(firstConnection) : firstModel ?? createModel(firstConnection)),
     [template, setTemplate] = useState(''),
     [secret, setSecret] = useState(''),
     [auth, setAuth] = useState<any>(),
@@ -222,11 +285,6 @@ function BackendServices({
     Boolean(secret) ||
     !sameData(connection, connectionBase.current);
   const modelChanged = !sameData(model, modelBase.current);
-  const canTestGeneration =
-    purpose === 'generation' &&
-    data.inference.models.some(
-      (model: ModelProfile) => model.connectionId === connection.id && model.generation.enabled,
-    );
   useUnsavedChanges(
     tab === 'models' ? modelChanged : connectionChanged,
     '模型服务',
@@ -360,9 +418,9 @@ function BackendServices({
                           : '执行配置',
                 )}
               </h2>
-              <Button secondary onClick={() => pickConnection(createConnection())}>
+              {!groupId && <Button secondary onClick={() => pickConnection(createConnection())}>
                 {t('添加服务')}
-              </Button>
+              </Button>}
             </div>
             {connections.map((entry) => (
               <div
@@ -429,7 +487,7 @@ function BackendServices({
                     </select>
                   </label>
                 )}
-                {adapters.some((entry) => entry.family === 'local-runtime') &&
+                {adapters.filter(entry => entry.id !== 'core.pi').length > 1 &&
                   !models.some((item) => item.connectionId === connection.id) && (
                     <label className="field">
                       <span>{t('服务类型')}</span>
@@ -553,7 +611,7 @@ function BackendServices({
                       {connections.some((c) => c.id === connection.id) && (
                         <Button
                           secondary
-                          disabled={connectionChanged}
+                          disabled={connectionChanged || !connections.some(saved => saved.id === connection.id)}
                           onClick={() =>
                             act(
                               async () =>
@@ -564,32 +622,12 @@ function BackendServices({
                             )
                           }
                         >
-                          {t('测试连接')}
-                        </Button>
-                      )}
-                      {canTestGeneration && ['api', 'pi'].includes(adapter.engine) && (
-                        <Button
-                          secondary
-                          disabled={connectionChanged}
-                          onClick={() =>
-                            act(
-                              async () =>
-                                setConnectionCheck(
-                                  await rpc('connections.test', {
-                                    id: connection.id,
-                                    generation: true,
-                                  }),
-                                ),
-                              t('推理测试完成'),
-                            )
-                          }
-                        >
-                          {t('测试推理')}
+                          {t(adapter.family === 'api' ? '读取模型目录' : '测试连接')}
                         </Button>
                       )}
                       {connectionCheck && !connectionChanged && (
                         <div className="muted">
-                          <span>{connectionCheck.ok ? t('连接可用') : t('连接不可用')}</span>
+                          {connectionCheck.verified !== 'upstream' && <span>{connectionCheck.ok ? t('连接可用') : t('连接不可用')}</span>}
                           {connectionCheck.detail && <small>{t(connectionCheck.detail)}</small>}
                           {['upstream', 'upstream+runtime'].includes(connectionCheck.verified) && (
                             <small>
@@ -601,17 +639,18 @@ function BackendServices({
                           {connectionCheck.verified === 'upstream+runtime' && (
                             <small>{t('DSH SDK 初始化正常；未发送推理请求。')}</small>
                           )}
-                          {connectionCheck.verified === 'generation' && (
-                            <small>
-                              {connectionCheck.model} ·{' '}
-                              {connectionCheck.toolCall
-                                ? t('流式回复和工具调用均已验证。')
-                                : t('流式回复已验证，模型未完成测试工具调用。')}
-                            </small>
-                          )}
                           {connectionCheck.note && <small>{t(connectionCheck.note)}</small>}
                         </div>
                       )}
+                      {adapter.family === 'api' && purpose === 'generation' && !connectionChanged && connections.some(c => c.id === connection.id) &&
+                        <Button secondary onClick={() => {
+                          const supported = adapter.connectionFields.find(field => field.key === 'protocol')?.options ?? [];
+                          const protocol = supported.find(option => !connections.some(c =>
+                            (c.serviceId ?? c.id) === (connection.serviceId ?? connection.id) && c.config.protocol === option));
+                          pickConnection({ ...connection, id: crypto.randomUUID(), name: (connection.name.slice(0, 66) + ' · ' + (protocol ?? connection.config.protocol)),
+                            serviceId: connection.serviceId ?? connection.id, purposes: ['generation'],
+                            config: { ...connection.config, protocol: protocol ?? connection.config.protocol } });
+                        }}>{t('添加另一种接口')}</Button>}
                       {connections.some((c) => c.id === connection.id) && (
                         <Button secondary onClick={() => pickModel(createModel(connection))}>
                           {t('选择可用模型')}
@@ -733,6 +772,10 @@ function BackendServices({
                         {t('服务设置')}
                       </Button>
                     </div>
+                    {modelConnection && model.generation.enabled && ['api', 'pi'].includes(modelAdapter?.engine ?? '') &&
+                      models.some(saved => saved.id === model.id) && (
+                        <ModelGenerationCheck key={model.id} model={model} connection={modelConnection} changed={modelChanged} />
+                      )}
                     {!!modelAdapter?.presets.length && (
                       <label className="field">
                         <span>{t('模型模板')}</span>
@@ -841,7 +884,8 @@ function BackendServices({
                           </Button>
                           {catalogIssue && <small className="warning">{catalogIssue}</small>}
                         </div>
-                        <details className="advanced-settings">
+                        <details className="advanced-settings"
+                          open={Boolean(catalogIssue) || catalog[model.connectionId]?.length === 0 || undefined}>
                           <summary>{t('手动填写模型 ID')}</summary>
                           <label className="field">
                             <span>{t('模型 ID')}</span>
@@ -1252,49 +1296,75 @@ export default function BackendsView(props: any) {
   const kinds = props.data.inference.kinds ?? [
     { id: 'core.language', label: '语言与视觉模型', capability: 'generation' },
   ];
-  const [selected, setSelected] = useState('');
+  const [filter, setFilter] = useState('');
+  const [editing, setEditing] = useState<{ purpose: string; connectionId?: string; modelId?: string; fresh?: boolean; addModel?: boolean }>();
   const [connecting, setConnecting] = useState(false);
-  if (props.embedded || (props.owner && props.owner !== 'core'))
-    return <BackendServices {...props} />;
-  const embedding = props.data.inference.models.find((entry: ModelProfile) => entry.id === props.data.routes?.['embeddings.encode']);
-  const bundled = props.data.inference.models.some((model: ModelProfile) => isBundledEmbedding(model, props.data.connections));
-  const chats = props.data.profiles.filter((entry: any) => entry.available && entry.eligibility?.conversation);
-  const kind = kinds.find((entry: any) => entry.id === selected) ?? kinds[0];
-  return (
-    <>
-      <div className="page-title">
-        <h1>{t('模型服务')}</h1>
+  if (props.embedded || (props.owner && props.owner !== 'core')) return <BackendServices {...props} />;
+  const { data } = props;
+  const models: ModelProfile[] = data.inference.models;
+  const bundled = models.some(model => isBundledEmbedding(model, data.connections));
+  const capability = (model: ModelProfile, purpose: string) =>
+    Boolean(model[purpose as keyof Pick<ModelProfile, 'generation'|'embedding'|'transcription'|'reranking'>]?.enabled);
+  const groups = new Map<string, Connection[]>();
+  for (const connection of data.connections as Connection[]) {
+    const adapter = data.inference.adapters.find((a: AdapterDescriptor) => a.id === connection.adapterId);
+    if (adapter?.workerOnly || connection.deployment === 'harness') continue;
+    if (filter && !models.some(m => m.connectionId === connection.id && capability(m, filter)) &&
+        !(adapter && connectionForPurpose(connection, adapter, models, filter as any))) continue;
+    const group = connection.serviceId ?? connection.id;
+    groups.set(group, [...(groups.get(group) ?? []), connection]);
+  }
+  const open = (purpose: string, connectionId?: string, modelId?: string, fresh = false, addModel = false) =>
+    requestNavigation(() => { setConnecting(false); setEditing({ purpose, connectionId, modelId, fresh, addModel }); });
+  const add = () => filter && filter !== 'generation' ? open(filter, undefined, undefined, true) : setConnecting(value => !value);
+  return <>
+    <div className="page-title page-title-actions"><h1>{t('模型服务')}</h1>
+      {!editing && <Button onClick={add}>{t('添加服务')}</Button>}
+    </div>
+    {editing ? <>
+      <Button secondary onClick={() => requestNavigation(() => setEditing(undefined))}>{t('返回模型总览')}</Button>
+      <BackendServices {...props} embedded purpose={editing.purpose} initialConnectionId={editing.connectionId}
+        initialModelId={editing.modelId} newService={editing.fresh} addModel={editing.addModel} />
+    </> : <>
+      <div className="page-sheets" aria-label={t('模型用途')}>
+        {[{ capability: '', label: '全部' }, ...kinds].map(entry => <button key={entry.capability}
+          aria-pressed={filter === entry.capability} className={filter === entry.capability ? 'active' : ''}
+          onClick={() => { setFilter(entry.capability); setConnecting(false); }}>{t(entry.label)}</button>)}
       </div>
-      <div className="row wrap" aria-label={t('模型用途')}>
-        <span>{t('聊天模型')} · {chats.length ? chats.map((p:any) => p.name).join('、') : t('待连接')}</span>
-        <span>{t('默认文本索引')} · {embedding ? modelDisplayName(embedding) : t('未配置')}</span>
-      </div>
-      {!selected && <section className="model-purpose-grid">{kinds.map((entry: any) => {
-        const models = props.data.inference.models.filter((p: any) => p[entry.capability]?.enabled);
-        return <article className="card" key={entry.id}><h2>{t(entry.label)}</h2>
-          <p>{models.map((p: ModelProfile) => modelDisplayName(p)).join('、') || t('未配置')}</p>
-          {entry.capability === 'generation' && <Button onClick={() => setConnecting(!connecting)}>{t('连接聊天模型')}</Button>}
-          <Button secondary onClick={() => { setConnecting(false); setSelected(entry.id); }}>{t('管理模型')}</Button>
-          {entry.capability === 'embedding' && !bundled && props.data.inference.adapters.some((a: any) => a.id === 'local-models.onnx') &&
-            <Button secondary onClick={() => props.act(() => rpc('models.restoreBundled'), t('内置模型已就绪'))}>{t('恢复内置模型')}</Button>}
-        </article>;
-      })}</section>}
-      {connecting && !selected && <QuickModel localRuntime={props.data.plugins.some((p: any) => p.id === 'local-models' && p.enabled)}
-        onReady={async () => { setConnecting(false); await props.act(async () => true); }} />}
-      {selected && <Button secondary onClick={() => requestNavigation(() => setSelected(''))}>{t('返回模型总览')}</Button>}
-      <div className="page-sheets" role="tablist" aria-label={t('模型分类')} hidden={!selected}>
-        {kinds.map((entry: any) => (
-          <button
-            role="tab"
-            key={entry.id}
-            aria-selected={kind.id === entry.id}
-            onClick={() => requestNavigation(() => setSelected(entry.id))}
-          >
-            {t(entry.label)}
-          </button>
-        ))}
-      </div>
-      {selected && <BackendServices {...props} key={kind.id} embedded purpose={kind.capability} /> }
-    </>
-  );
+      {connecting && <><QuickModel localRuntime={data.plugins.some((p: any) => p.id === 'local-models' && p.enabled)}
+        onReady={async modelId => { await props.act(async () => true); setConnecting(false);
+          setEditing({ purpose: 'generation', modelId }); }} />
+        <Button secondary onClick={() => open('generation', undefined, undefined, true)}>{t('其他接入器')}</Button></>}
+      {!groups.size && <p className="muted">{t('此用途还没有模型服务。')}</p>}
+      <div className="model-services-overview">{[...groups].map(([group, endpoints]) => {
+        const root = data.connections.find((c: Connection) => c.id === group) ?? endpoints[0];
+        return <section className="card" key={group}><h2>{root.name}</h2>
+          {endpoints.map(connection => {
+            const adapter = data.inference.adapters.find((a: AdapterDescriptor) => a.id === connection.adapterId);
+            const entries = models.filter(m => m.connectionId === connection.id && (!filter || capability(m, filter)));
+            const purposeFor = (m?: ModelProfile) => filter || kinds.find((k: any) => m && capability(m, k.capability))?.capability ||
+              connection.purposes?.[0] || kinds.find((k: any) => adapter?.[k.capability]?.length)?.capability || 'generation';
+            return <div key={connection.id} className="model-endpoint">
+              <div className="row between"><small>{connection.deployment === 'local' ? t('本地') : t('在线 API')}
+                {' · '}{String(connection.config.protocol ?? (adapter ? t(adapter.label) : t('当前不可用')))}</small>
+                <Button secondary disabled={!adapter} onClick={() => open(purposeFor(entries[0]), connection.id)}>{t('服务设置')}</Button>
+              </div>
+              {adapter && <details className="model-add-purpose"><summary>{t('添加模型')}</summary>
+                <div className="row wrap">{kinds.filter((k: any) => adapter[k.capability]?.length &&
+                  (!filter || k.capability === filter) && (connection.config.protocol !== 'anthropic-messages' || k.capability === 'generation'))
+                  .map((k: any) => <Button key={k.id} secondary onClick={() => open(k.capability, connection.id, undefined, false, true)}>{t(k.label)}</Button>)}</div>
+              </details>}
+              {entries.map(m => <button key={m.id} className="model-overview-row" disabled={!adapter}
+                onClick={() => open(purposeFor(m), connection.id, m.id)}>
+                <strong>{modelDisplayName(m)}</strong><small>{m.id === data.routes?.['embeddings.encode'] ? t('默认文本索引') :
+                  kinds.filter((k: any) => capability(m, k.capability)).map((k: any) => t(k.label)).join(' · ')}</small>
+              </button>)}
+            </div>;
+          })}
+        </section>;
+      })}</div>
+      {(!filter || filter === 'embedding') && !bundled && data.inference.adapters.some((a: any) => a.id === 'local-models.onnx') &&
+        <Button secondary onClick={() => props.act(() => rpc('models.restoreBundled'), t('内置模型已就绪'))}>{t('恢复内置模型')}</Button>}
+    </>}
+  </>;
 }

@@ -383,7 +383,7 @@ export function avatarPlugin(
               : result,
         };
       });
-      ctx.capabilities.provide('channels.send@1', 'avatar.bubble', 'Desktop bubble', async (v) => {
+      ctx.capabilities.provide('channels.saved-send@1', 'avatar.bubble', 'Desktop bubble', async (v) => {
         const message = store.message(v.messageId);
         invariant(
           message && message.conversationId === v.conversationId && message.text === v.text,

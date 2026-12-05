@@ -67,12 +67,14 @@ export function registerInferenceAdapters(
         'anthropic-messages': 'Anthropic Messages',
       },
     };
-    const connectionSchema =
-      kind === 'api'
-        ? z.object({ ...common, provider: z.string().default('openai'), protocol: generationProtocol.default('openai-completions') }).strict()
-        : kind === 'pi'
-          ? z.object({ ...common, provider: z.string().default('openai'), protocol: generationProtocol.default('openai-completions') }).strict()
-          : z
+    const isApi = kind === 'api' || kind === 'pi';
+    const connectionSchema = isApi
+      ? z.object({
+          ...common,
+          provider: z.string().default('openai'),
+          protocol: generationProtocol.default('openai-completions'),
+        }).strict()
+      : z
               .object({
                 ...(kind === 'codex' ? {} : common),
                 command: z.string().default(kind === 'codex' ? 'codex' : 'dsh'),
@@ -157,6 +159,7 @@ export function registerInferenceAdapters(
       embedding: kind === 'api' ? ['text'] : [],
       generationProvider: providerId,
       modelCatalogProvider: providerId,
+      ...(isApi && { modelCatalogScope: 'connection' as const }),
       ...(kind === 'api' ? { embeddingProvider: 'core.api', reranking: ['text'] as const as any, rerankingProvider: 'core.api' } : {}),
     };
     caps.provide(

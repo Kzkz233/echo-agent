@@ -377,6 +377,12 @@ export class Router {
       },
     } satisfies Backend;
   }
+  modelReceipt(profile: Profile, source: TaskModelReceipt['source']): TaskModelReceipt {
+    const connection = profile.connectionId && this.store.document<{ name: string }>('connections', profile.connectionId);
+    return { profileId: profile.id, model: profile.model, source,
+      ...(connection ? { connectionId: profile.connectionId, connectionName: connection.name } : {}),
+      ...(['api', 'pi'].includes(profile.kind) ? { protocol: profile.protocol } : {}) };
+  }
   taskModel(task: Task, personaId: string, explicit?: string, resume?: string) {
     const role = this.store.document<{ mainConversationId: string }>('characters', personaId);
     const choice = taskModelChoice(resume || explicit,
@@ -385,8 +391,7 @@ export class Router {
     const fallback = !choice.profileId && !role ? this.route(task, personaId) : undefined;
     const profileId = choice.profileId ?? fallback?.id;
     const profile = this.requireTaskModel(task, profileId);
-    const receipt: TaskModelReceipt = { profileId: profile.id, model: profile.model,
-      source: fallback ? 'legacy' : resume ? 'resume' : choice.source };
+    const receipt = this.modelReceipt(profile, fallback ? 'legacy' : resume ? 'resume' : choice.source);
     return { profile, receipt };
   }
   requireTaskModel(task: Task, profileId: string | undefined) {
@@ -1247,7 +1252,7 @@ export class Router {
           bubble: input.bubble ?? false,
           ...(delivery ? { delivery, implicitDelivery: !input.delivery, deliveryChecked: true } : {}),
           ...(input.workSession ? { workSession: true } : {}),
-          ...(input.taskModel ? { taskModel: { ...input.taskModel, model: profile.model } } : {}),
+          taskModel: this.modelReceipt(profile, input.taskModel?.source ?? 'binding'),
           origin: input.origin,
           triggerKind: input.triggerKind,
           ...(input.messageOrigin ? { messageOrigin: input.messageOrigin } : {}),

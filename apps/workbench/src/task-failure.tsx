@@ -1,3 +1,4 @@
+import { modelSources } from './task-model-details.tsx';
 import { AppTime } from './message-time.tsx';
 import { useEffect, useState } from 'react';
 import { failedTaskRuns, type FailedTaskRun, type TaskFailure } from '../../../packages/contracts/task-failure.ts';
@@ -6,7 +7,7 @@ import { t } from './i18n.ts';
 import { Button } from './ui.tsx';
 
 const stages = { execution:'任务执行', compaction:'上下文压缩', handoff:'主会话接棒', finalization:'整理收尾' };
-const causes = { network:'网络连接中断', timeout:'请求超时', auth:'服务拒绝访问', quota:'服务额度不足',
+const causes = { protocol:'模型接口续接失败', network:'网络连接中断', timeout:'请求超时', auth:'服务拒绝访问', quota:'服务额度不足',
   rate:'请求受限', upstream:'上游服务错误', limit:'模型长度限制', checkpoint:'检查点待完成', other:'查看错误详情' };
 
 export function FailurePanel({ failure }: { failure: TaskFailure }) {
@@ -22,7 +23,7 @@ export function FailurePanel({ failure }: { failure: TaskFailure }) {
   }
   return <div className="stack">
     <strong>{t(stages[failure.stage])} · {t(causes[failure.category])}</strong>
-    {failure.model && <small>{[failure.model, failure.connectionName].filter(Boolean).join(' · ')}</small>}
+    {failure.model && <small>{[failure.model, failure.connectionName, failure.protocol, failure.modelSource && t(modelSources[failure.modelSource])].filter(Boolean).join(' · ')}</small>}
     <details><summary>{t('错误详情')}</summary><p className="readable-pre">{failure.error}</p></details>
     {failure.connectionId && <div><Button secondary disabled={pending} onClick={check}>{t('检查模型连接')}</Button></div>}
     {feedback && <p role="status">{feedback}</p>}

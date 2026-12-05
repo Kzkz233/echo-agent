@@ -15,6 +15,7 @@ export function ModelChoice({
   inheritLabel = '跟随伙伴默认',
   inheritValue,
   showInheritedModel = true,
+  mainOnly = false,
   personaId,
   backendKinds,
   disabled = false,
@@ -29,6 +30,7 @@ export function ModelChoice({
   inheritLabel?: string;
   inheritValue?: string;
   showInheritedModel?: boolean;
+  mainOnly?: boolean;
   personaId?: string;
   backendKinds?: string[];
   disabled?: boolean;
@@ -77,7 +79,7 @@ export function ModelChoice({
   const defaults = data?.inference?.defaults ?? catalog?.defaults ?? {};
   const role = personaId ? defaults[personaId] : undefined;
   const inherited =
-    inheritValue ?? (role ? (taskId ? role.routes?.[taskId] : undefined) || role.main : undefined);
+    inheritValue ?? (role ? (!mainOnly && taskId ? role.routes?.[taskId] : undefined) || role.main : undefined);
   const hasInheritance = inheritValue !== undefined || Boolean(personaId);
   const eligible = profiles.filter((profile: any) =>
     modelEligible(profile, { taskId, executor, backendKinds }),
@@ -153,7 +155,7 @@ export function ModelChoice({
         >
           <option value="" disabled={!canInherit || (executor && selectedExecutor !== 'builtin')}>
             {t(inherit ? emptyLabel : '选择模型')}
-            {inherit && inheritedProfile ? ' · ' + modelDisplayName(inheritedProfile) : ''}
+            {inherit && inheritedProfile ? ' · ' + [modelDisplayName(inheritedProfile), inheritedProfile.connectionName].filter(Boolean).join(' · ') : ''}
             {inherit && hasInheritance && !canInherit ? ' · ' + t('当前不可用') : ''}
           </option>
           {candidates.map((profile: any) => (
@@ -169,7 +171,8 @@ export function ModelChoice({
           )}
         </select>
       </label>
-      {showInheritedModel && (data || catalog) && !value && !canInherit && !issue && (
+      {selected?.model && selected.name !== selected.model && <small>{t('模型 ID')} · {selected.model}</small>}
+      {inherit && showInheritedModel && (data || catalog) && !value && !canInherit && !issue && (
         <small className="warning">{t('默认模型不可用于此任务，请指定兼容的模型。')}</small>
       )}
       {issue && <p className="warning">{issue}</p>}

@@ -13,6 +13,7 @@ export const workerTemplate = z.object({
   name: z.string().trim().min(1).max(80),
   description: z.string().max(1500).default(''),
   profileId: z.string().default(''),
+  modelSource: z.enum(['task', 'main', 'policy']).optional(),
   reasoning: reasoning.default('inherit'),
   projectDirectory: z.string().default(''),
   workspaces: z

@@ -75,8 +75,7 @@ test('a contributed trigger observes expiration and cannot reuse the mail relay 
   await until(()=>app.deliveries.rows().every(row=>row.state!=='pending'&&row.state!=='sending'));
   assert.equal(sends, 0);
   assert.equal(app.store.documents('channel-outbound').length, 0);
-  await app.registry.call('channels.bind', { ...binding, automaticTriggerKinds: ['fixture.changed'] }, internal);
-  await app.registry.call('automation.dispatch', { ...input, requestId: 'fixture-relay' }, caller);
+  await app.registry.call('automation.dispatch', { ...input, outputTargets:['channels.binding.' + binding.id], requestId: 'fixture-relay' }, caller);
   await until(() => sends === 1);
 });
 
@@ -101,9 +100,8 @@ test('external reference ownership survives plugin unload and protects the saved
 test('a pending legacy outbound action waits for its adapter and an unknown send is never repeated', async (t) => {
   const app = await setup(t, []), chat = conversation(app), backend = new FakeBackend();
   app.router.backends.set('api', backend);
-  const binding = await app.registry.call('channels.bind', {
-    adapter: 'fixture.channel', peer: 'fixture', conversationId: chat.id, automaticSources: ['care'],
-  }, internal);
+  const binding = {id:'old-peer', adapter:'fixture.channel', peer:'fixture', enabled:true, conversationId:chat.id, automaticSources:['care']};
+  app.store.put('channel-bindings', binding.id, binding);
   const run = await app.router.send({
     requestId: 'persist-delivery', conversationId: chat.id, text: 'Proactive turn', source: 'care',
   });

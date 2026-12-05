@@ -7,6 +7,105 @@ import { profileSchema } from '../packages/contracts/index.ts';
 import { conversationPermissions } from '../packages/contracts/interaction.ts';
 import { setup } from './helpers.ts';
 
+test('Responses uses real reasoning data from either stream or terminal output for tool continuation', async t => {
+  const app = await setup(t, []);
+  let toolExecutions = 0;
+  app.registry.register({
+    owner: 'core', name: 'fixture.replay', description: 'Read a synthetic value',
+    permission: 'fixture.read', input: z.object({}), output: z.unknown(), mcp: true,
+    run: () => { toolExecutions++; return { value: 'ECHO_OK' }; },
+  });
+  const transcript: any[] = [];
+  const reasoning = { type: 'reasoning', id: 'rs_fixture', summary: [{ type: 'summary_text', text: 'Display summary' }] };
+  const nativeText = [{ type: 'reasoning_text', text: 'Complete reasoning, preserved verbatim. ' }];
+  const call = (name: string) => ({
+    type: 'function_call', id: 'fc_fixture', name, arguments: '{}', call_id: 'call_fixture',
+  });
+  const reply = [{ type: 'message', id: 'msg_fixture', role: 'assistant',
+    status: 'completed', content: [{ type: 'output_text', text: 'ECHO_OK' }] }];
+  for (const source of ['delta', 'terminal', 'encrypted', 'summary-only', 'rejected']) {
+    const wireRequests: any[] = [];
+    const providerReasoning = source === 'encrypted' ? { ...reasoning, encrypted_content: 'fixture-opaque' } : reasoning;
+    const server = createServer(async (req, res) => {
+      let text = '';
+      for await (const chunk of req) text += chunk;
+      const body = JSON.parse(text);
+      wireRequests.push(body);
+      if (source === 'rejected' && wireRequests.length > 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ type: 'upstream_error', message: 'The reasoning_text in thinking mode must be passed back.' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (wireRequests.length > 1) {
+        const item = reply[0];
+        res.end(event({ type: 'response.output_item.added', output_index: 0, item: { ...item, content: [] } }) +
+          event({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'ECHO_OK' }) +
+          event({ type: 'response.output_item.done', output_index: 0, item }) +
+          event({ type: 'response.completed', response: { id: 'resp_fixture', status: 'completed', output: reply } }));
+        return;
+      }
+      const probe = JSON.stringify(body.input).includes('echo_connection_test');
+      const toolCall = call(probe ? 'echo_connection_test' : 'fixture_replay');
+      const wireItems = [providerReasoning, toolCall];
+      if (source === 'encrypted' || source === 'summary-only' || source === 'rejected') {
+        res.end(output(wireItems));
+        return;
+      }
+      const parts = [
+        event({type: 'response.output_item.added', output_index: 0, item: { ...reasoning, summary: [] }}),
+        ...(source === 'delta' ? [
+          event({type: 'response.reasoning_text.delta', output_index: 0, content_index: 0, item_id: reasoning.id, delta: 'Complete reasoning, '}),
+          event({type: 'response.reasoning_text.delta', output_index: 0, content_index: 0, item_id: reasoning.id, delta: 'preserved verbatim. '}),
+        ] : []),
+        event({type: 'response.output_item.done', output_index: 0, item: reasoning}),
+        event({type: 'response.output_item.added', output_index: 1, item: { ...toolCall, arguments: '' }}),
+        event({type: 'response.output_item.done', output_index: 1, item: toolCall}),
+        event({type: 'response.completed', response: { id: 'resp_fixture', status: 'completed',
+          output: source === 'terminal' ? [{ ...reasoning, content: nativeText }, toolCall] : wireItems,
+          usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 } }}),
+      ];
+      res.end(parts.join(''));
+    });
+    await new Promise<void>(done => server.listen(0,'127.0.0.1',done));
+    try {
+      const profile = profileSchema.parse({ id: 'fixture-replay', kind: 'pi', name: 'Fixture', model: 'synthetic',
+        protocol: 'openai-responses', reasoningStyle: source === 'encrypted' ? 'effort' : 'deepseek', reasoning: 'high',
+        endpoint: 'http://127.0.0.1:' + (server.address() as {port:number}).port });
+      if (source === 'summary-only') {
+        const probe = await app.api.checkGeneration(profile, AbortSignal.timeout(5000));
+        assert(probe.toolCall && probe.note?.includes('只返回思考摘要'));
+      } else {
+        const pi = new PiBackend(app.registry, async () => 'fixture-secret', () => new Set(['fixture.read']));
+        const promise = pi.generate({
+          profile, requestId: 'fixture-replay-' + source, messages: [{ role: 'user', text: 'Read the fixture' }],
+          permissions: conversationPermissions.parse({ pi: { tools: 'none', echoTools: 'granted' } }),
+          onTranscript: message => String(transcript.push(message)),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (source === 'rejected') {
+          await assert.rejects(promise, { code: 'provider_reasoning_replay' });
+        } else assert.equal((await promise).text, 'ECHO_OK');
+      }
+      assert.equal(wireRequests.length, 2);
+      const wire = wireRequests[1];
+      assert.equal(wire.reasoning.effort, 'high');
+      const replay = wire.input.find((item: any) => item.type === 'reasoning');
+      const expected = source === 'delta' || source === 'terminal'
+        ? { ...reasoning, content: nativeText }
+        : providerReasoning;
+      assert.deepEqual(replay, expected);
+      assert.deepEqual(wire.input.filter((item: any) => /function_call/.test(item.type)).map((item: any) => item.call_id), ['call_fixture','call_fixture']);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(done => server.close(() => done()));
+    }
+  }
+  assert.equal(toolExecutions,4);
+  assert.equal(transcript.filter(message => message.role === 'assistant' && message.content.some((block: any) =>
+    block.type === 'thinking' && JSON.parse(block.thinkingSignature)?.content?.[0]?.text === nativeText[0].text)).length,2);
+});
+
 const event = (value: object) => 'data: ' + JSON.stringify(value) + '\n\n';
 function output(items: any[]) {
   return items.map((item, output_index) => event({ type: 'response.output_item.added', output_index,

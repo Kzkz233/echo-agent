@@ -13,16 +13,7 @@ test('manual Care checks share the canonical trigger path, preserve the plan and
   await app.plugins.enable('avatar');
   app.router.backends.set('api', backend);
   backend.responder = submitFixtureReplies;
-  await app.registry.call(
-    'channels.bind',
-    {
-      adapter: 'fixture.external',
-      peer: 'invented-peer',
-      conversationId: chat.id,
-      automaticSources: ['care'],
-    },
-    internal,
-  );
+  app.store.put('channel-bindings','offline',{id:'offline',enabled:true,adapter:'fixture.external',peer:'invented-peer',conversationId:chat.id,automaticSources:['care']});
   app.care.saveRule('test-rule', {
     enabled: true,
     conversationId: chat.id,

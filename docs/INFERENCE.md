@@ -8,11 +8,35 @@ Echo separates three records.
 
 | Record | Owns |
 | --- | --- |
-| Connection | Adapter, endpoint or command, credential reference and service settings |
+| Connection | Adapter, endpoint or command, API protocol, credential reference and service settings |
 | Model | Connection reference, model name or artifacts, modalities, reasoning and output settings |
 | Task route | The model selected for a registered application or companion task |
 
 Configure reusable services in **Settings → Model Services**. Worker connections belong to their Codex or DeepSeek Harness extension. A service can expose several models while sharing credentials. Credentials remain protected references and are not copied into companion packages.
+
+For API services, choose the protocol supported by the configured endpoint. A gateway can expose
+Responses, Chat Completions, or Anthropic Messages independently of the model it routes to.
+The selected protocol controls serialization, while the model's reasoning settings control the
+request parameters. **Read model catalog** checks the directory. **Test companion conversation** belongs
+to a saved model and uses that model's settings. It checks a tool round trip when the model
+calls the test tool. The test reports streamed text, tool invocation, continuation, and the reasoning fields observed on the wire. Models configured for image input also receive a synthetic image, scored separately from text. Each result is timestamped. A changed configuration marks the previous result as historical. API services
+can group additional same-origin interfaces that reuse a credential reference. Each model
+retains its own connection ID and protocol. The settings overview groups interfaces by service
+and filters models by registered purpose.
+
+Task settings preview the next model using registered model fields and the companion's current
+binding. New runs record the model, service name, wire protocol (where applicable) and selection
+source at execution time. Task history can show separate worker and handoff models.
+
+Built-in API adapters share a directory snapshot across models on each connection. The same
+snapshot supplies reasoning options and declared model capacity. An API model with a manually
+entered identifier can generate even when directory discovery is unavailable. Native and plugin
+adapters may still scope discovery to a model when their directory depends on it.
+
+Responses continuation keeps native encrypted reasoning or original reasoning text with the
+tool call. A display summary alone leaves full reasoning replay unverified, even when a short
+tool test succeeds. If the endpoint rejects replay, Echo reports a protocol compatibility error.
+Tasks with a saved checkpoint can use their normal recovery action.
 
 Connection classification comes from the registered adapter. Legacy API connections marked as external workers are displayed as API services; their endpoints and credential references remain unchanged.
 

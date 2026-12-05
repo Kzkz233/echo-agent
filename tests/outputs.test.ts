@@ -18,11 +18,14 @@ test('startup output migration preserves canonical Care and Review settings, not
   const care={id:'legacy-care',name:'Legacy care',enabled:false,conversationId:chat.id,mode:'probability',probability:17};
   app.care.saveRule(care.id,care);
   app.reviews.saveTask('legacy-review',{personaId:'companion',name:'Legacy review',enabled:false,reportConversationId:chat.id});
+  app.store.put('channel-bindings','legacy-contact',{id:'legacy-contact',conversationId:chat.id,adapter:'fixture',peer:'example',enabled:true,alsoBubble:true,automaticSources:['notification']});
+  app.reviews.saveTask('quiet-review',{personaId:'companion',name:'Quiet',enabled:false,reportConversationId:chat.id,outputTargets:[]});
+  app.store.set('outputs.explicitRecipients.v1',true);
   const beforeCare=app.store.get<any[]>('care.rules',[]),beforeReview=app.store.get<any[]>('review.tasks',[]);
   const type=(await app.automation.catalog(new AbortController().signal)).types.find(t=>t.id==='care.rules')!;
   assert.equal(type.items[0].settings?.mode,'opportunities');
   assert.equal(type.items[0].persistedSettings?.mode,'probability');
-  app.store.set('outputs.taskMigration.v1',false);
+  for (const type of ['care.rules','review.policies']) app.store.set('outputs.explicitRecipients.v2.' + type,false);
   app.store.set('plugins.intent',Object.fromEntries(app.plugins.intent));
   await app.close();
   app=await Application.create({runtime,project});
@@ -32,6 +35,8 @@ test('startup output migration preserves canonical Care and Review settings, not
       const migrated=next.find(item=>item.id===prior.id);
       if(!prior.conversationId&&!prior.reportConversationId){assert.deepEqual(migrated,prior);continue;}
       assert(Array.isArray(migrated.outputTargets),key+': '+prior.id);
+      if(prior.id==='quiet-review'){assert.deepEqual(migrated,prior);continue;}
+      if(prior.id==='legacy-review')assert(migrated.outputTargets.includes('channels.binding.legacy-contact'));
       const {outputTargets,...rest}=migrated;
       assert.deepEqual(rest,prior);
     }
@@ -396,8 +401,12 @@ test('legacy notification and Review bindings migrate to Review targets without 
       },
       internal,
     );
-    const plan = await app.deliveries.plan(chat.id, 'review', undefined, { bubble: true });
-    assert(plan.targets.some((t) => t.id === 'channels.binding.binding'));
+    const binding = app.channels.bindings()[0];
+    app.store.put('channel-bindings', binding.id, {...binding, automaticSources:[source]});
+    const ids = app.channels.legacyRecipients(chat.id, ['review']);
+    assert.deepEqual(ids, ['channels.binding.binding']);
+    assert(!(await app.deliveries.plan(chat.id, 'review')).targets.some(t => ids.includes(t.id)));
+    const plan = await app.deliveries.plan(chat.id, 'review', ids);
     await app.deliveries.publish({
       id: 'report-' + source,
       personaId: 'companion',

@@ -117,6 +117,8 @@ for (const protocol of generationProtocol.options)
       let toolRuns = 0,
         requests = 0;
       let serverError: unknown;
+      let imageReply: 'match' | 'mismatch' | 'rejected' = 'match';
+      let imageChecks = 0;
       app.registry.register({
         name: 'fixture.read',
         owner: 'core',
@@ -158,7 +160,25 @@ for (const protocol of generationProtocol.options)
           if (protocol === 'openai-responses') assert.equal(data.store, false);
           const turns = data.messages ?? data.input;
           const continuation = JSON.stringify(turns);
+          let imageAnswer: string | undefined;
+          if (continuation.includes('three bands of color')) {
+            imageChecks++;
+            if (imageReply === 'rejected') {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: { message: 'Image inputs are unsupported' } }));
+              return;
+            }
+            const png = continuation.match(/iVBORw0KGgo[A-Za-z0-9+/=]+/)?.[0];
+            assert(png);
+            const { data: pixels, info } = await (await import('sharp')).default(Buffer.from(png,'base64')).removeAlpha().raw().toBuffer({resolveWithObject:true});
+            const colors: Record<string,string> = {'255,0,0':'red','0,0,255':'blue','0,128,0':'green','255,255,0':'yellow','0,0,0':'black','255,255,255':'white'};
+            imageAnswer = imageReply === 'mismatch' ? 'incorrect' : [48,144,240].map(x=>{
+              const p=(info.width*64+x)*info.channels;
+              return colors[Array.from(pixels.subarray(p,p+3)).join(',')];
+            }).join(' ');
+          }
           const isProbe = continuation.includes('Call echo_connection_test');
+          if (isProbe) assert.equal(data.model, 'second-inference-model');
           const hasToolResult =
             protocol === 'openai-completions'
               ? turns.some((m: any) => m.role === 'tool')
@@ -185,7 +205,7 @@ for (const protocol of generationProtocol.options)
           res.end(
             providerStream(
               protocol,
-              isProbe ? 'ECHO_OK' : 'Fixture reply',
+              imageAnswer ?? (isProbe ? 'ECHO_OK' : 'Fixture reply'),
               wantsTool ? toolName : undefined,
               continuation.includes('Truncate fixture'),
             ),
@@ -238,13 +258,47 @@ for (const protocol of generationProtocol.options)
       });
       assert.equal(result.text, 'Fixture reply');
       assert.equal(toolRuns, 1);
-      const check = await app.registry.call(
-        'connections.test',
-        { id: 'fixture-protocol', generation: true },
-        ui,
-      );
+      await app.router.inference.saveModel({
+        id: 'second-profile', name: 'Second saved model', connectionId: 'fixture-protocol',
+        model: 'second-inference-model', generation: { enabled: true, inputs: ['text'] },
+      });
+      await assert.rejects(app.registry.call(
+        'connections.test', { id: 'fixture-protocol', generation: true }, ui,
+      ), { code: 'model_test_selection_required' });
+      const check = await app.registry.call('profiles.testGeneration', { id: 'second-profile' }, ui);
       assert.equal(check.verified, 'generation');
+      assert.equal(check.image, undefined);
+      assert.equal(imageChecks, 0);
       assert.equal(check.toolCall, true);
+      assert.equal(check.continued, true);
+      const prior = await app.registry.call('profiles.lastGenerationTest', { id: 'second-profile' }, ui);
+      assert.equal(prior.current, true);
+      assert.equal(prior.result.at, check.at);
+      const savedProbeModel = app.router.inference.models().find(m => m.id === 'second-profile')!;
+      await app.router.inference.saveModel({ ...savedProbeModel, maxOutputTokens: 3333 });
+      assert.equal((await app.registry.call('profiles.lastGenerationTest', { id: 'second-profile' }, ui)).current, false);
+      await app.router.inference.saveModel({...savedProbeModel, generation:{ enabled:true, inputs:['text','image'] },
+        ...(protocol === 'openai-completions' ? {reasoning:'high',reasoningStyle:'chat_template'} : {})});
+      const imageCheck = () => app.registry.call('profiles.testGeneration',{id:'second-profile'},ui);
+      const seen = await imageCheck();
+      assert.equal(seen.ok, true);
+      assert.deepEqual(seen.image, {ok:true});
+      if (protocol === 'openai-completions') {
+        assert.deepEqual(seen.reasoningRequest, {sent:true,fields:['chat_template_kwargs.enable_thinking'],accepted:true});
+        imageReply = 'mismatch';
+        const failed = await imageCheck();
+        assert.equal(failed.ok, false);
+        assert.equal(failed.image.ok, false);
+        assert.equal(failed.textReceived, true);
+        imageReply = 'rejected';
+        const rejected = await imageCheck();
+        assert.equal(rejected.ok, false);
+        assert.equal(rejected.textReceived, true);
+        assert.deepEqual(rejected.image, {ok: false, error: '模型接口返回 HTTP 400。'});
+      }
+      assert.equal(imageChecks, protocol === 'openai-completions' ? 3 : 1);
+      assert.equal(check.model, 'second-inference-model');
+      assert.equal(check.protocol, protocol);
       assert.equal(toolRuns, 1);
       const deltas: string[] = [];
       assert.equal(
@@ -279,6 +333,7 @@ for (const protocol of generationProtocol.options)
         );
       }
       assert.equal(serverError, undefined);
-      assert.equal(requests, protocol === 'openai-completions' ? 6 : 7);
+      const baselineRequests = protocol === 'openai-completions' ? 6 : 7;
+      assert.equal(requests, baselineRequests + imageChecks * 3);
     },
   );

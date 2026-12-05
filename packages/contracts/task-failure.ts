@@ -3,9 +3,11 @@ import { id } from './index.ts';
 
 export const taskFailure = z.object({
   stage: z.enum(['execution', 'compaction', 'handoff', 'finalization']),
-  category: z.enum(['network', 'timeout', 'auth', 'quota', 'rate', 'upstream', 'limit', 'checkpoint', 'other']),
+  category: z.enum(['network', 'timeout', 'auth', 'quota', 'rate', 'upstream', 'limit', 'checkpoint', 'protocol', 'other']),
   error: z.string(),
   model: z.string().optional(),
+  protocol: z.string().optional(),
+  modelSource: z.enum(['task','main','resume','legacy','binding','policy']).optional(),
   connectionId: id.optional(),
   connectionName: z.string().optional(),
 });

@@ -44,6 +44,7 @@ export const connectionSchema = z
     id,
     name: z.string().min(1).max(100),
     adapterId: id,
+    serviceId: id.optional(),
     purposes: z
       .array(z.enum(['generation', 'embedding', 'reranking', 'transcription']))
       .min(1)
@@ -83,6 +84,7 @@ export const adapterSchema = z.object({
   generationProvider: id.optional(),
   prepareModelProvider: id.optional(),
   modelCatalogProvider: id.optional(),
+  modelCatalogScope: z.enum(['connection', 'model']).optional(),
   modelIdentityField: z.string().optional(),
   embeddingIdentityFields: z.array(z.string()).optional(),
   presets: z

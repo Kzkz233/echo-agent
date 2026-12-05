@@ -2353,7 +2353,7 @@ export class Reviews {
             const rows = this.store.db.prepare(`
               SELECT id, json_extract(data,'$.createdAt') createdAt, json_extract(data,'$.personaId') personaId,
                 json_extract(data,'$.error') error, json_extract(data,'$.profileId') profileId,
-                json_extract(data,'$.taskModel.model') model, json_extract(data,'$.policy.profileId') taskProfileId,
+                json_extract(data,'$.taskModel') modelReceipt, json_extract(data,'$.policy.profileId') taskProfileId,
                 json_extract(data,'$.agentFinished') agentFinished, json_extract(data,'$.failureCode') failureCode, json_extract(data,'$.runtimeVersion') runtimeVersion,
                 json_extract(data,'$.nextPacket') completed, coalesce(json_extract(data,'$.totalPackets'),json_array_length(data,'$.packets')) total
               FROM documents WHERE namespace='review-jobs' AND json_extract(data,'$.state')='paused'
@@ -2364,7 +2364,7 @@ export class Reviews {
               const expectedProfileId = finalize ? undefined : this.resumeModel({personaId:String(row.personaId),
                 policy:{id:v.taskId, profileId:row.taskProfileId ? String(row.taskProfileId) : undefined}})?.profileId;
               return { id:row.id, createdAt:row.createdAt, failure:describeFailure(this.store, String(row.error || '整理中断。'),
-                finalize ? 'finalization' : 'execution', row.profileId ? String(row.profileId) : undefined, row.model ? String(row.model) : undefined),
+                finalize ? 'finalization' : 'execution', row.profileId ? String(row.profileId) : undefined, row.modelReceipt ? JSON.parse(String(row.modelReceipt)) : undefined),
                 checkpoint:{completed:Number(row.completed), total:Number(row.total),
                   ...(expectedProfileId || finalize ? {resumeOperation:'review.resume', expectedProfileId} : {})} };
             });
@@ -2389,7 +2389,7 @@ export class Reviews {
           return jobs.map(({ materials, packets, pending, repairs, ...job }) => ({
               ...job,
               ...(job.state === 'paused' ? { mayRepairActions: rejectedProposal(job.error,job.failureCode), resumeModel: this.resumeModel(job),
-                failure:job.error && describeFailure(this.store,job.error,job.agentFinished ? 'finalization' : 'execution',job.profileId,job.taskModel?.model) } : {}),
+                failure:job.error && describeFailure(this.store,job.error,job.agentFinished ? 'finalization' : 'execution',job.profileId,job.taskModel) } : {}),
               repairCount: repairs?.length ?? 0,
               pendingPacket: pending?.packetIndex,
               materialCount: job.materialCount ?? materials.length,

@@ -2,13 +2,13 @@ import { useMessageNow } from './message-time.tsx';
 import { statusText } from './i18n.ts';
 import { locale } from './i18n.ts';
 import { t } from './i18n.ts';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { rpc } from './client.ts';
 import { localDay, localTime } from '../../../packages/kernel/time.ts';
-import { agendaOccursOn } from '../../../plugins/agenda/range.ts';
+import { agendaDayRange } from '../../../plugins/agenda/range.ts';
 import { useConfirm } from './ui.tsx';
 import { OutputTargetsField } from './output-targets.tsx';
-import { AgendaFields, startAgendaDrag, useAgendaMove } from './agenda-interactions.tsx';
+import { AgendaFields, mergeAgendaChanges, useAgendaSelection, useAgendaRefresh, useAgendaMove } from './agenda-interactions.tsx';
 const dateInput = (s: string | undefined, timezone: string) =>
   s
     ? localDay(new Date(s), timezone) +
@@ -46,17 +46,22 @@ export function AgendaCalendar({ data, act }: any) {
     }
     return () => { active = false; };
   }, [editing, form.reminder?.enabled, reminderOwner, form.conversationId]);
-  const load = async () => {
-    const [items, history, fields] = await Promise.all([
-      rpc('agenda.list'),
-      rpc('agenda.reminders'),
-      rpc('agenda.fields'),
-    ]);
-    setRows(items);
-    setReminders(history);
-    setFields(fields);
+  const revision = useRef(0);
+  const reloadRows = useAgendaRefresh(async () => {
+    const request = ++revision.current;
+    try {
+      const items = await rpc('agenda.list');
+      if (request === revision.current) { setRows(items); setIssue(''); }
+    } catch (error) { if (request === revision.current) setIssue((error as Error).message); }
+  });
+  const [issue, setIssue] = useState('');
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const selection = useAgendaSelection([rows, month, expanded]);
+  const applyChanges = (changes: any[]) => {
+    revision.current++;
+    setRows(current => mergeAgendaChanges(current, changes));
   };
-  const movement = useAgendaMove(act, load);
+  const movement = useAgendaMove(act, reloadRows, applyChanges);
   useEffect(() => {
     const queued = new Set(reminders.filter(row => row.state === 'queued').map(row => row.outputId));
     if (!queued.size) return;
@@ -69,25 +74,31 @@ export function AgendaCalendar({ data, act }: any) {
     return () => { active = false; window.removeEventListener('echo-event', listener); };
   }, [reminders]);
   useEffect(() => {
-    void load();
+    let active = true;
+    const aux = (type: string) => {
+      const read = (operation: string, setter: (v: any[]) => void) =>
+        void rpc(operation).then(result => { if (active) setter(result); }).catch(error => { if (active) setIssue(error.message); });
+      if (type !== 'agenda.reminder') read('agenda.fields', setFields);
+      read('agenda.reminders', setReminders);
+    };
+    reloadRows();
+    aux('open');
     const cb = (e: any) => {
-      if (
-        ['agenda.updated', 'agenda.reminder', 'connection.ready', 'plugins.changed'].includes(
-          e.detail.type,
-        )
-      )
-        void load();
+      const type = e.detail.type;
+      if (type === 'agenda.updated') { reloadRows(); return; }
+      if (type === 'agenda.reminder') { aux(type); return; }
+      if (type === 'connection.ready' || type === 'plugins.changed') { reloadRows(); aux(type); }
     };
     window.addEventListener('echo-event', cb);
-    return () => window.removeEventListener('echo-event', cb);
-  }, []);
+    return () => { active = false; revision.current++; window.removeEventListener('echo-event', cb); };
+  }, [reloadRows]);
   const run = async (fn: () => Promise<any>) => {
     setBusy(true);
     try {
       await act(async () => {
         await fn();
-        await load();
-      });
+        reloadRows();
+      }, undefined, false);
     } finally {
       setBusy(false);
     }
@@ -118,17 +129,23 @@ export function AgendaCalendar({ data, act }: any) {
     });
     setEditing(true);
   };
-  const first = new Date(month.getFullYear(), month.getMonth(), 1),
-    start = new Date(first);
-  start.setDate(1 - ((first.getDay() + 6) % 7));
-  const days = Array.from({ length: 42 }, (_, i) => {
-    const d = new Date(start);
-    d.setDate(d.getDate() + i);
-    return d;
-  });
-  const dayOf = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  const contains = (item: any, day: string) => agendaOccursOn(item, day, timezone);
+  const days = useMemo(() => {
+    const first = new Date(month.getFullYear(), month.getMonth(), 1);
+    const start = 1 - ((first.getDay() + 6) % 7);
+    return Array.from({length: 42}, (_, i) => {
+      const date = new Date(month.getFullYear(), month.getMonth(), start+i);
+      const key = [date.getFullYear(), String(date.getMonth()+1).padStart(2,'0'), String(date.getDate()).padStart(2,'0')].join('-');
+      return { date, key };
+    });
+  }, [month]);
+  const buckets = useMemo(() => {
+    const result = new Map(days.map(({key}) => [key, [] as any[]]));
+    for (const item of rows) {
+      const range = agendaDayRange(item, timezone);
+      if (range) for (const {key} of days) if (key >= range[0] && key <= range[1]) result.get(key)!.push(item);
+    }
+    return result;
+  }, [rows, days, timezone]);
   return (
     <>
       <div className="page-title">
@@ -136,6 +153,7 @@ export function AgendaCalendar({ data, act }: any) {
       </div>
       <div className="row toolbar">
         {movement.undo}
+        {selection.controls}
         <button
           aria-label={t('Previous month')}
           onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1))}
@@ -160,19 +178,24 @@ export function AgendaCalendar({ data, act }: any) {
           {t('New entry')}{' '}
         </button>
       </div>
+      {issue && <p role="alert" className="error">{issue}</p>}
       <div className="agenda-layout">
         <div className="card">
-          <div className="calendar-grid">
+          <div className="calendar-grid" {...selection.surface}>
             {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
               <b className="calendar-weekday" key={d}>
                 {t(d)}
               </b>
             ))}
-            {days.map((day) => {
-              const key = dayOf(day);
+            {days.map(({ date: day, key }) => {
+              const items = buckets.get(key)!;
+              const closed = items.filter(item => item.state !== 'open').length;
+              const collapsible = closed > 0 && (closed === items.length || key < today);
+              const showAll = !collapsible || expanded.has(key);
               return (
                 <section
                   key={key}
+                  data-agenda-date={key}
                   onDragOver={movement.hover}
                   onDragLeave={movement.leave}
                   onDrop={(event) => void movement.drop(event, key)}
@@ -188,21 +211,27 @@ export function AgendaCalendar({ data, act }: any) {
                       ＋
                     </button>
                   </div>
-                  {rows
-                    .filter((i) => contains(i, key))
+                  {items
+                    .filter((i) => showAll || i.state === 'open')
                     .map((i) => (
-                      <button
-                        key={i.id}
-                        draggable={!busy && !movement.moving}
-                        onDragStart={(event) => startAgendaDrag(event, i)}
-                        className={'calendar-entry priority-' + i.priority + ' ' + i.state}
-                        onClick={() => edit(i)}
-                        title={i.notes}
-                      >
-                        {i.reminder?.enabled ? '◷ ' : ''}
-                        {i.title}
-                      </button>
+                      <div key={i.id} {...selection.props(i)} draggable={!busy && !movement.moving}
+                        className={'calendar-entry priority-' + i.priority + ' ' + i.state}>
+                        {i.state !== 'cancelled' && <input type="checkbox" checked={i.state === 'done'} disabled={busy}
+                          aria-label={t(i.state === 'done' ? '恢复任务 ' : '完成任务 ') + i.title}
+                          onChange={() => void run(async () => {
+                            const saved = await rpc('agenda.save', {...i, state: i.state === 'done' ? 'open' : 'done'});
+                            applyChanges([saved]);
+                          })} />}
+                        <button type="button" onClick={() => edit(i)} title={i.notes}>
+                          {i.reminder?.enabled ? '◷ ' : ''}{i.title}
+                        </button>
+                      </div>
                     ))}
+                  {collapsible && <button className="calendar-closed-count" aria-expanded={showAll} onClick={() => setExpanded(current => {
+                    const next = new Set(current);
+                    if (next.has(key)) next.delete(key); else next.add(key);
+                    return next;
+                  })}>{t('已结束 {count} 项', {count: closed})} {showAll ? '▴' : '▾'}</button>}
                 </section>
               );
             })}
@@ -213,6 +242,7 @@ export function AgendaCalendar({ data, act }: any) {
             <>
               <h2>{t('Entry details')}</h2>
               <p>{t('点击日期旁的 ＋ 新增条目，点击条目编辑。')}</p>
+              <p>{t('从空白处拖动框选，按 Ctrl 或 ⌘ 点选多项')}</p>
             </>
           ) : (
             <>

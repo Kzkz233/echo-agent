@@ -1,7 +1,9 @@
 import { Maintenance, contributeMaintenance } from '../../packages/kernel/maintenance.ts';
 import { occurrenceHistory } from '../../packages/kernel/schedule-policy.ts';
-import { recordedTasks, taskHistory } from '../../packages/kernel/task-history.ts';
-import { Deliveries } from '../../packages/kernel/delivery.ts';
+import { latestFailedTaskExecutions, recordedTasks, taskExecutionFailures, taskHistory } from '../../packages/kernel/task-history.ts';
+import { Deliveries, defaultOutputTargets } from '../../packages/kernel/delivery.ts';
+import { modelFieldsForTask, configuredTaskModel } from '../../packages/contracts/task-model.ts';
+import { characterSettings } from '../../packages/kernel/characters.ts';
 import { characterActive, characterEnabled } from '../../packages/kernel/characters.ts';
 import { ensureBundledEmbedding } from './bundled-models.ts';
 import { registerChatSetup } from './chat-setup.ts';
@@ -25,7 +27,7 @@ import { version } from '../../packages/contracts/version.ts';
 import { Updates } from '../../packages/kernel/updates.ts';
 import { attachmentInput } from '../../packages/contracts/execution.ts';
 import { isDeepStrictEqual } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -38,6 +40,7 @@ import {
   conversationSchema,
   profileSchema,
   preferencesSchema,
+  EchoError,
   reasoning,
   invariant,
   type Conversation,
@@ -538,22 +541,7 @@ export class Application {
         app.store.set('setup.bundledEmbedding.pending', false);
       }
       if (!options.plugins) migrateRoleToolGrants(app.store, app.plugins.characterPermissions());
-      if (!options.plugins && !app.store.get('outputs.taskMigration.v1',false)) {
-        const catalog=await app.automation.catalog(new AbortController().signal);
-        for(const type of catalog.types) {
-          const field=type.fields.find(field=>field.kind==='outputs');
-          if(!field)continue;
-          for(const item of type.items) {
-            const settings=item.persistedSettings??item.settings;
-            if(!settings||settings.outputTargets!==undefined)continue;
-            const conversationId=String(settings.conversationId||settings.reportConversationId||'');
-            if(!app.store.conversation(conversationId))continue;
-            const plan=await app.deliveries.plan(conversationId,(field.outputSourceField?field.outputSources?.[String(settings[field.outputSourceField])]:undefined)??field.outputSource??'notification',undefined,{bubble:field.legacyBubble??Boolean(settings.bubble)});
-            await app.automation.mutate(type.id,{action:'save',id:item.id,settings:{...settings,outputTargets:plan.targets.map(t=>t.id)}},new AbortController().signal);
-          }
-        }
-        if (!catalog.unavailable.length) app.store.set('outputs.taskMigration.v1',true);
-      }
+      if (!options.plugins) await app.migrateTaskRecipients();
       await app.router.inference.refresh();
       if (!options.plugins && app.store.documents<any>('characters').some(c=>
         ['echo-starter-hina','echo-starter-miyu'].includes(c.package?.id) || app.store.get('starter.art.pending.'+c.id,false))) {
@@ -637,10 +625,13 @@ export class Application {
       op(name, '读取自动化任务', z.object({ type:id.optional() }), 'automation.read', async (value, _caller, signal) => {
         const catalog = await this.automation.catalog(signal, view, value.type);
         if (view === 'definition') return { ...catalog, sources:this.triggerActions.sources() };
+        const failures = latestFailedTaskExecutions(this.store, value.type);
         const types = catalog.types.map(type => {
           const items = type.items.map(item => {
             const personaId = item.personaId || item.settings?.personaId as string | undefined || this.store.conversation(String(item.settings?.conversationId ?? ''))?.personaId;
-            return personaId && !characterActive(this.store, personaId) ? {...item, state:'paused', nextAt:undefined, suspendedByCharacter:true} : item;
+            const lastFailedExecutionAt = failures.get(JSON.stringify([type.id, item.id, personaId]));
+            const row = { ...item, lastFailedExecutionAt };
+            return personaId && !characterActive(this.store, personaId) ? {...row, state:'paused', nextAt:undefined, suspendedByCharacter:true} : row;
           });
           return view === 'instances' ? { id:type.id, items } : { ...type, items };
         });
@@ -659,7 +650,9 @@ export class Application {
         const linked = new Set(results.flatMap(r => r.outputs.map(o => o.id)));
         const otherOutputs = this.deliveries.recent({ personaId,taskType:v.type,taskId:v.id }).filter(o => !linked.has(o.id))
           .map(o => ({ ...o, deliveries:this.deliveries.rows(o.id) }));
-        return { results,otherOutputs, occurrences: occurrenceHistory(this.store, v.type, v.id, personaId) };
+        const linkedRuns = new Set(results.map(result => result.executionRunId).filter(Boolean));
+        const failures = taskExecutionFailures(this.store, v.type, v.id, personaId).filter(run => !linkedRuns.has(run.id));
+        return { results, otherOutputs, failures, occurrences: occurrenceHistory(this.store, v.type, v.id, personaId) };
       });
     op('work.list', '读取伙伴的全部工作会话', z.object({ personaId: id.optional() }), 'delegation.read',
       (value, caller) => {
@@ -844,7 +837,7 @@ export class Application {
         return this.automation.mutate(v.type, { action: 'run', id: v.id, requestId: v.requestId }, scopedSignal);
       },
     );
-    op('outputs.targets', '读取会话可选的输出位置', z.object({ conversationId: id.optional(), personaId: id.optional(), source:z.string().optional(), bubble:z.boolean().optional() }), 'conversation.read', async(v,_c,signal)=>{ const targets=await this.deliveries.catalog(v.conversationId ?? (v.personaId && this.store.document<{mainConversationId:string}>('characters',v.personaId)?.mainConversationId) ?? 'draft-'+v.personaId,signal,v.personaId); return {targets,defaults:targets.filter(t=>t.id==='core.chat'||(v.bubble&&t.id==='avatar.bubble')||t.legacySources.includes(v.source)||t.legacySources.includes('*')).map(t=>t.id)}; });
+    op('outputs.targets', '读取会话可选的输出位置', z.object({ conversationId: id.optional(), personaId: id.optional(), source:z.string().optional(), bubble:z.boolean().optional() }), 'conversation.read', async(v,_c,signal)=>{ const targets=await this.deliveries.catalog(v.conversationId ?? (v.personaId && this.store.document<{mainConversationId:string}>('characters',v.personaId)?.mainConversationId) ?? 'draft-'+v.personaId,signal,v.personaId); return {targets,defaults:defaultOutputTargets(targets, v.source ?? '', v.bubble)}; });
     op('outputs.list', '读取任务结果与各渠道投递回执', z.object({ personaId:id.optional(), taskType:id.optional(), taskId:id.optional() }), 'automation.read', async v=>{
       await this.deliveries.refreshQueued('avatar');
       return this.deliveries.recent(v).map(output=>({...output,deliveries:this.deliveries.rows(output.id)}));
@@ -1072,33 +1065,58 @@ export class Application {
     );
     op('models.resources', '读取本地模型资源状态',z.object({}),'system.read',()=>this.localResources.status());
     op('models.release', '释放空闲本地模型',z.object({}),'local-models.write',()=>this.localResources.releaseIdle());
-    op('connections.test', '测试连接是否可用', z.object({ id, generation: z.boolean().default(false) }), 'system.read', async (v, _caller, signal) => {
+    const probeSignature = async (profile: ReturnType<Router['profile']>) => {
+      const version = await this.secrets.revision(profile.apiKeyRef);
+      return createHash('sha256').update(JSON.stringify([profile, version])).digest('hex');
+    };
+    op('profiles.lastGenerationTest', '读取上次伙伴对话测试', z.object({ id }), 'system.read', async ({ id }) => {
+      const last = this.store.document<{ signature: string; result: unknown }>('model-generation-tests', id);
+      if (!last) return null;
+      return { current: last.signature === await probeSignature(this.router.profile(id)), result: last.result };
+    }, false);
+    const testSavedGeneration = async (profileId: string, signal: AbortSignal) => {
+      const model = this.router.inference.models().find(model => model.id === profileId);
+      invariant(model?.generation.enabled, 'missing_model', '请选择已保存并启用生成能力的模型。');
+      const profile = this.router.profile(profileId);
+      invariant(['api', 'pi'].includes(profile.kind), 'model_test_unsupported',
+        '此接入器通过服务设置检查其原生运行环境。');
+      const signature = await probeSignature(profile);
+      const startedAt = new Date().toISOString();
+      let probe;
+      try { probe = await this.api.checkGeneration(profile, signal); }
+      catch (error) {
+        signal.throwIfAborted();
+        probe = { ok: false, toolCall: false, continued: false, textReceived: false,
+          reasoningRequest: { sent: false, fields: [], accepted: false },
+          error: error instanceof EchoError ? error.message : '推理测试未收到完整回复。请检查 API 协议、凭据和模型。' };
+      }
+      const result = { ...probe, at: new Date().toISOString(), model: profile.model, protocol: profile.protocol };
+      const latest = this.store.document<{ startedAt: string }>('model-generation-tests', profileId);
+      if ((!latest || latest.startedAt <= startedAt) && this.store.document('profiles', profileId))
+        this.store.put('model-generation-tests', profileId, { startedAt, signature, result });
+      return result;
+    };
+    op('profiles.testGeneration', '测试当前模型配置的对话、工具与图像能力',
+      z.object({ id }), 'system.read', (v, _caller, signal) => testSavedGeneration(v.id, signal), false);
+    op('connections.test', '测试服务是否可用', z.object({ id, generation: z.boolean().default(false) }), 'system.read', async (v, _caller, signal) => {
       const connection = this.router.inference.connections().find((item) => item.id === v.id);
       invariant(connection, 'missing_connection', '连接不存在。');
       const adapter = this.router.inference.adapter(connection.adapterId);
-      const configuredModel = this.router.inference
-        .models()
-        .find((model) => model.connectionId === connection.id && model.generation.enabled);
-      const profile = configuredModel
-        ? this.router.profile(configuredModel.id)
-        : profileSchema.parse({
-            ...connection.config,
-            id: connection.id,
-            name: connection.name,
-            connectionId: connection.id,
-            adapterId: adapter.id,
-            kind: adapter.engine,
-          });
-      const backend = this.router.backends.get(adapter.engine);
+      const configured = this.router.inference.models().filter(model => model.connectionId === connection.id && model.generation.enabled);
       if (v.generation) {
-        invariant(['api', 'pi'].includes(adapter.engine) && configuredModel,
-          'missing_model', '请先为此连接保存一个生成模型。');
-        return { ...(await this.api.checkGeneration(profile, signal)), model: profile.model };
+        invariant(configured.length === 1, 'model_test_selection_required', '请在模型设置中选择要测试的生成模型。');
+        return testSavedGeneration(configured[0].id, signal);
       }
+      if (['api', 'pi'].includes(adapter.engine)) {
+        const models = await this.router.inference.discover(this.router.inference.connectionProfile(v.id), true, signal);
+        return { ok: true, kind: 'api', verified: 'upstream', modelCount: models.length, models };
+      }
+      const profile = configured[0] ? this.router.profile(configured[0].id) : this.router.inference.connectionProfile(v.id);
+      const backend = this.router.backends.get(adapter.engine);
       if (backend?.checkConnection) return backend.checkConnection(profile);
-      if(this.capabilities.list('core.inference.check-connection@1').some(p=>p.id===adapter.id&&p.state==='active'))
-        return this.capabilities.invoke(this.router.inference.owner,'core.inference.check-connection@1',adapter.id,{connection},signal);
-      return { ok:false,kind:adapter.family,transport:adapter.engine,verified:'unverified',detail:'此接入器尚未提供连接检查' };
+      if (this.capabilities.list('core.inference.check-connection@1').some(p => p.id === adapter.id && p.state === 'active'))
+        return this.capabilities.invoke(this.router.inference.owner, 'core.inference.check-connection@1', adapter.id, { connection }, signal);
+      return { ok: false, kind: adapter.family, transport: adapter.engine, verified: 'unverified', detail: '此接入器尚未提供连接检查' };
     });
     op('inference.options', '读取可用模型和执行器选项', z.object({}), 'system.read', async () => {
       await this.router.inference.refresh();
@@ -1118,9 +1136,25 @@ export class Application {
         defaults: this.inferenceDefaults(),
       };
     });
-    op('inference.references', '读取模型的配置引用', z.object({ id }), 'system.read', (v) =>
-      this.router.inference.references(v.id),
-    );
+    op('inference.references', '读取模型的配置引用', z.object({ id }), 'system.read', async (v, caller, signal) => {
+      const refs = this.router.inference.references(v.id);
+      if (caller.kind === 'mcp' || !this.registry.allowed(caller, 'automation.read')) return refs;
+      const roles = this.inferenceDefaults();
+      const catalog = await this.automation.catalog(signal);
+      for (const type of catalog.types) for (const item of type.items) {
+        const settings = item.settings ?? {};
+        const owner = item.personaId ?? String(settings.personaId ?? '');
+        const role = roles[owner];
+        if (!role) continue;
+        const fields = modelFieldsForTask(type.fields, settings);
+        const policy = fields.some(f => f.kind === 'execution') ? characterSettings(this.store, owner, 'delegation', {}) : undefined;
+        if (fields.some(f => configuredTaskModel(f, settings, role.main, role.routes, policy).profileId === v.id)) {
+          const name = this.store.document<{ name: string }>('personas', owner)?.name;
+          refs.push({ id: type.id + ':' + item.id, kind: 'task', label: [name, item.name].filter(Boolean).join(' · ') });
+        }
+      }
+      return refs;
+    }, false);
     op('profiles.save', '保存模型配置', modelProfileSchema, 'system.write', async (v) => {
       const previous = this.router.inference.models().find((model) => model.id === v.id);
       const connection = this.router.inference
@@ -1153,6 +1187,7 @@ export class Application {
         '此模型仍被伙伴或任务使用，请先更换这些配置中的模型。',
       );
       this.store.remove('profiles', v.id);
+      this.store.remove('model-generation-tests', v.id);
       const routes = this.store.get<Record<string, string>>('routes', {});
       for (const [task, model] of Object.entries(routes)) if (model === v.id) delete routes[task];
       this.store.set('routes', routes);
@@ -1254,6 +1289,7 @@ export class Application {
       async (v) => {
         try {
           v.enabled ? await this.plugins.enable(v.id) : await this.plugins.disable(v.id);
+          if (v.enabled) await this.migrateTaskRecipients();
           if (v.enabled && ['avatar','chatstick'].includes(v.id) && this.store.documents<any>('characters').some(role=>this.store.get('starter.art.pending.'+role.id,false)))
             await this.registry.call('characters.examples.refresh',{requestId:randomUUID()},internal);
         } finally {
@@ -1787,6 +1823,39 @@ export class Application {
     });
     return [...references,...this.deliveries.references(conversationId)];
   }
+  private async migrateTaskRecipients() {
+    const signal = new AbortController().signal;
+    const providers = this.capabilities.list('core.automation.types@1').filter(p => p.state === 'active');
+    for (const provider of providers) {
+      const marker = 'outputs.explicitRecipients.v2.' + provider.id;
+      if (this.store.get(marker, false)) continue;
+      const catalog = await this.automation.catalog(signal, undefined, provider.id);
+      if (catalog.unavailable.length || !catalog.types.length) continue;
+      const type = catalog.types[0], field = type.fields.find(f => f.kind === 'outputs');
+      let complete = true;
+      for (const item of field ? type.items : []) {
+        const settings = item.persistedSettings ?? item.settings;
+        if (!field || !settings || settings[field.key] !== undefined) continue;
+        const conversationId = String(settings.conversationId || settings.reportConversationId || '');
+        if (!this.store.conversation(conversationId)) continue;
+        const source = (field.outputSourceField && field.outputSources?.[String(settings[field.outputSourceField])]) || field.outputSource || 'notification';
+        try {
+          const available = await this.deliveries.catalog(conversationId, signal, undefined, { requireComplete: true });
+          const ids = new Set([...defaultOutputTargets(available, source, field.legacyBubble ?? Boolean(settings.bubble)),
+            ...this.channels.legacyRecipients(conversationId, [source])]);
+          const targets = [...available.map(t => t.id).filter(id => ids.delete(id)), ...ids];
+          await this.automation.mutate(type.id, type.supportsPatch
+            ? { action: 'save', id: item.id, patch: true, requireExisting: true, expected: { [field.key]: undefined }, settings: { [field.key]: targets } }
+            : { action: 'save', id: item.id, settings: { ...settings, [field.key]: targets } }, signal);
+        } catch (error) {
+          complete = false;
+          this.events.emit('automation.migration.deferred', { type: type.id, id: item.id, reason: String(error) });
+        }
+      }
+      if (complete) this.store.set(marker, true);
+    }
+  }
+
   async close() {
     if (this.closing) return;
     this.closing = true;

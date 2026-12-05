@@ -14,6 +14,7 @@ import type {
 import { rpc } from './client.ts';
 import { t } from './i18n.ts';
 import { ReasoningSelect } from './reasoning-select.tsx';
+import { TaskModelPreview } from './task-model-details.tsx';
 import { ModelChoice } from './model-choice.tsx';
 import { taskModelChoice } from '../../../packages/contracts/task-model.ts';
 import { WorkExecutionSettings, WorkContextSettings } from './work-settings.tsx';
@@ -110,8 +111,9 @@ export function TaskField({
         executor={field.kind === 'executor'}
         taskId={field.inferenceTask}
         inheritLabel={field.modelFallback === 'main' ? '使用主会话模型' : undefined}
-        inheritValue={field.modelFallback === 'main' ? profileId ?? '' : profileId}
-        showInheritedModel={field.modelFallback === 'main'}
+        mainOnly={field.modelFallback === 'main'}
+        inheritValue={profileId}
+        showInheritedModel
         personaId={String(draft.settings.personaId ?? '') || undefined}
         onChange={(next) => onChange(field.key, next || undefined)}
       />
@@ -443,10 +445,13 @@ export function AutomationView({
                 </span>
               </p>
             </div>
+            {activityItem.lastFailedExecutionAt && <strong className="warning">{t('最近一次执行失败')} · <AppTime at={activityItem.lastFailedExecutionAt}/></strong>}
             <span className={'state-pill ' + (activityItem.state === 'running' ? 'on' : '')}>
               {t(activityItem.suspendedByCharacter ? '伙伴已停用' : stateLabels[activityItem.state])}
             </span>
           </div>
+          <TaskModelPreview fields={activityType.fields} settings={activityItem.settings ?? {}}
+            personaId={activityItem.personaId ?? personaId ?? activityItem.settings?.personaId as string | undefined} />
           {activityType.failuresOperation && <TaskCheckpoints key={activityType.id + ':' + activityItem.id}
             owner={activityType.owner} operation={activityType.failuresOperation} taskId={activityItem.id}
             personaId={personaId ?? activityItem.personaId}/>}
@@ -638,6 +643,7 @@ export function AutomationView({
                   >
                     <span>
                       <strong>{item.name}</strong>
+                      {item.lastFailedExecutionAt && <small className="warning">{t('最近一次执行失败')} · <AppTime at={item.lastFailedExecutionAt}/></small>}
                       <small>
                         {t(entry.name)}
                         {item.subject ? ' · ' + item.subject : ''}

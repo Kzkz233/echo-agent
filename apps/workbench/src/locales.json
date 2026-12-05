@@ -1,5 +1,181 @@
 [
   [
+    "使用测试对话，最多两次模型请求。支持图片的配置另测一张合成图，按服务计费。",
+    "Up to two model requests for chat, plus a synthetic image for image-enabled profiles. Provider charges apply."
+  ],
+  [
+    "思考参数",
+    "Reasoning parameters"
+  ],
+  [
+    "带参数请求成功",
+    "Request succeeded with these parameters"
+  ],
+  [
+    "未验证成功",
+    "Not verified successfully"
+  ],
+  [
+    "本次请求未携带思考参数",
+    "This request sent no reasoning parameters"
+  ],
+  [
+    "未发送请求",
+    "Request not sent"
+  ],
+  [
+    "旧测试未记录思考参数",
+    "This older test did not record reasoning parameters"
+  ],
+  [
+    "图像输入",
+    "Image input"
+  ],
+  [
+    "测试图识别正确",
+    "Test image identified correctly"
+  ],
+  [
+    "图像测试失败",
+    "Image test failed"
+  ],
+  [
+    "图像测试的回答与测试图不符。",
+    "The answer did not match the test image."
+  ],
+  [
+    "未验证",
+    "Unverified"
+  ],
+  [
+    "最近一次执行失败",
+    "Last execution failed"
+  ],
+  [
+    "模型接口续接失败",
+    "The model interface rejected continuation"
+  ],
+  [
+    "正在测试推理…",
+    "Testing generation…"
+  ],
+  [
+    "保存模型后可测试当前配置。",
+    "Save the model to test these settings."
+  ],
+  [
+    "工具测试已通过，但此连接只返回思考摘要，未验证完整思考数据的回传。",
+    "The tool test passed, but this connection returned only a reasoning summary. Full reasoning replay is unverified."
+  ],
+  [
+    "恢复任务 ",
+    "Reopen task "
+  ],
+  [
+    "完成任务 ",
+    "Complete task "
+  ],
+  [
+    "从空白处拖动框选，按 Ctrl 或 ⌘ 点选多项",
+    "Drag on empty space to select, or Ctrl/⌘-click items"
+  ],
+  [
+    "已结束 {count} 项",
+    "{count} finished"
+  ],
+  [
+    "已选 {count} 项",
+    "{count} selected"
+  ],
+  [
+    "外部联系人（如 c2c:openid）",
+    "External contact (QQ: c2c:openid or group:openid)"
+  ],
+  [
+    "正在测试伙伴对话…",
+    "Testing companion conversation…"
+  ],
+  [
+    "测试伙伴对话",
+    "Test companion conversation"
+  ],
+  [
+    "使用合成对话，最多两次模型请求，按服务计费。",
+    "Uses a synthetic conversation and up to two model requests. Provider rates apply."
+  ],
+  [
+    "上次测试",
+    "Last test"
+  ],
+  [
+    "以前配置的测试",
+    "Test from a previous configuration"
+  ],
+  [
+    "已收到正文",
+    "Received response text"
+  ],
+  [
+    "未收到正文",
+    "No response text received"
+  ],
+  [
+    "已调用测试工具",
+    "Test tool called"
+  ],
+  [
+    "本次未验证工具调用",
+    "Tool invocation unverified in this test"
+  ],
+  [
+    "工具返回后已继续回答",
+    "Replied after receiving the tool result"
+  ],
+  [
+    "工具返回后未完成回复",
+    "No completed reply after the tool result"
+  ],
+  [
+    "读取模型目录",
+    "Read model catalog"
+  ],
+  [
+    "添加另一种接口",
+    "Add another interface"
+  ],
+  [
+    "此用途还没有模型服务。",
+    "No model services for this purpose yet."
+  ],
+  [
+    "本次会话绑定",
+    "Conversation binding"
+  ],
+  [
+    "伙伴委派设置",
+    "Companion delegation settings"
+  ],
+  [
+    "正在读取模型配置…",
+    "Reading model configuration…"
+  ],
+  [
+    "伙伴任务设置",
+    "Companion task settings"
+  ],
+  [
+    "下次执行模型",
+    "Model for next run"
+  ],
+  [
+    "接棒模型",
+    "Handoff model"
+  ],
+  [
+    "其他接入器",
+    "Other adapters"
+  ],
+  [
     "提供方不可用",
     "(provider unavailable)"
   ],

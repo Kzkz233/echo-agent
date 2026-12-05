@@ -146,7 +146,9 @@ test('Review checkpoints survive a failed attempt, preserve candidate evidence a
   assert(!app.store.allMessages(app.reviews.jobs().find(row => row.id === job.id)!.workerConversationId!).some(row => row.meta.reviewPacket !== undefined));
   await app.router.bind(role.mainConversationId, 'next-model', new AbortController().signal);
   const listing = await app.registry.call('review.list', {}, internal) as any[];
-  assert.deepEqual(listing.find(row => row.id === job.id).resumeModel, {
+  const projected = listing.find(row => row.id === job.id).resumeModel;
+  assert.ok(projected.connectionName);
+  assert.deepEqual(projected, { connectionId: app.router.profile('next-model').connectionId, connectionName: projected.connectionName, protocol: app.router.profile('next-model').protocol,
     profileId: 'next-model', model: 'synthetic-next', source: 'main',
   });
   await assert.rejects(app.registry.call('review.resume', { id: job.id, confirmed: true, expectedProfileId: 'test' }, internal), /续跑模型已改变/);
@@ -157,8 +159,8 @@ test('Review checkpoints survive a failed attempt, preserve candidate evidence a
   const attempts = app.store.runs().filter(run => run.conversationId === done.workerConversationId)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   assert.deepEqual(attempts.map(run => run.meta.taskModel), [
-    { profileId: 'test', model: 'synthetic', source: 'main' },
-    { profileId: 'next-model', model: 'synthetic-next', source: 'main' },
+    app.router.modelReceipt(app.router.profile('test'), 'main'),
+    app.router.modelReceipt(app.router.profile('next-model'), 'main'),
   ]);
   assert.equal(app.store.documents<any>('memories').filter(row => row.text === 'KEEP_NARRATIVE').length, 1);
 });

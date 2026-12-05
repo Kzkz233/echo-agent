@@ -165,3 +165,26 @@ test('new Review defaults to main work history, keeps registered optional source
   assert((await app.reviews.collect(main.personaId)).some(m => m.text.includes('EXTRA_FACT')));
   assert.deepEqual(app.reviews.tasks()[0].conversationIds, [extra.id]);
 });
+
+test('failed visual inference is visible on the task without any parent handoff, including after pause and recovery', async t => {
+  const {app, main, fake, frame} = await fixture(t, false);
+  fake.responder = async () => { throw Error('模型接口返回 HTTP 400。'); };
+  await app.observations.process([frame()], undefined, 'screen');
+  const history = (personaId:string) => app.registry.call('automation.history', {type:'observation.tasks',id:'screen',personaId}, internal);
+  const taskRow = async () => (await app.registry.call('automation.instances',{type:'observation.tasks'},internal))
+    .types[0].items.find((i:any)=>i.id==='screen');
+  const page = await history(main.personaId);
+  assert.equal(page.results.length,0);
+  assert.equal(page.failures.length,1);
+  assert.match(page.failures[0].failure.error,/HTTP 400/);
+  assert.equal((await taskRow()).lastFailedExecutionAt,page.failures[0].at);
+  assert.deepEqual((await history('other')).failures,[]);
+  const config=app.observations.config('screen');
+  app.observations.configure({...config,enabled:false});
+  assert.equal((await taskRow()).lastFailedExecutionAt,page.failures[0].at);
+  app.observations.configure(config);
+  fake.responder=async()=>({text: JSON.stringify({summary:'Fixture frame',attention:'',periodSummary:'Fixture period'})});
+  await app.observations.process([frame()],undefined,'screen');
+  assert.equal((await taskRow()).lastFailedExecutionAt,undefined);
+  assert.equal((await history(main.personaId)).failures[0].id,page.failures[0].id);
+});

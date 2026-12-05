@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { Api, AssistantMessage, AssistantMessageEvent, Model } from '@earendil-works/pi-ai';
 import { createAssistantMessageEventStream, type AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
 import { isRetryableAssistantError, retryDelayMs } from '@earendil-works/pi-ai/utils/retry';
+import { reasoningReplayRejected } from './responses-replay.ts';
 import type { GenerateRequest } from '../contracts/index.ts';
 
 export const maxModelRetries = 5;
@@ -35,6 +36,7 @@ export class ModelStepRetry {
   async again(message: string) {
     if (this.budget.used >= maxModelRetries || this.signal.aborted || this.minimumDelay > 30000) return false;
     if (this.status && this.status >= 400 && !transientStatus.has(this.status)) return false;
+    if (reasoningReplayRejected(message)) return false;
     const detail = [this.status, this.transport, message].join(' ');
     if (/cert(?:ificate|_)|ERR_TLS|ERR_INVALID_URL|redirect count|insufficient.balance|credits? exhausted|content_filter|invalid_api_key/i.test(detail)) return false;
     // The upstream classifier only inspects these two fields. Preserve its billing/limit exclusions.

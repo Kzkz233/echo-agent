@@ -36,6 +36,8 @@ export const rescheduleInput = z.object({
   revision: z.number().int().positive(),
   date: z.iso.date(),
   requestId: id,
+  fromDate: z.iso.date().optional(),
+  selection: z.array(z.object({ id, revision: z.number().int().positive() })).optional(),
   moveChildren: z.boolean().default(true),
   extensions: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
 });

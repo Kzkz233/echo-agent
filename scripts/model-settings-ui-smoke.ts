@@ -12,9 +12,15 @@ import { listenBrowserHttp } from '../packages/kernel/http-listener.ts';
 const project = resolve(import.meta.dirname, '..');
 const runtime = await mkdtemp(join(tmpdir(), 'Echo-model-settings-'));
 const bodies: any[] = [];
+let directoryAvailable = true;
 const upstream = createServer(async (req, res) => {
   if (req.method === 'GET') {
     res.setHeader('Content-Type', 'application/json');
+    if (!directoryAvailable) {
+      res.writeHead(404);
+      res.end(JSON.stringify({ error: 'Fixture does not list models' }));
+      return;
+    }
     res.end(JSON.stringify({ data: [{ id: 'synthetic' }] }));
     return;
   }
@@ -64,10 +70,12 @@ const browser = await chromium.launch({ channel: 'msedge', headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
 const errors: string[] = [];
 page.on('pageerror', (error) => errors.push(error.message));
+const openFixtureService = () => page.getByRole('button', { name: '服务设置', exact: true }).click();
 try {
   await page.goto(
     `http://127.0.0.1:${http.port}/?window=settings&page=backends#token=${http.token}`,
   );
+  await openFixtureService();
   await page.getByRole('button', { name: 'Synthetic model', exact: true }).click();
   await page.getByText('生成参数', { exact: true }).click();
   await page.getByText('高级生成限制', { exact: true }).click();
@@ -88,6 +96,7 @@ try {
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('button', { name: '保存服务', exact: true })).toBeVisible();
   await page.reload();
+  await openFixtureService();
   await page.getByRole('button', { name: 'Synthetic model', exact: true }).click();
   await page.getByText('生成参数', { exact: true }).click();
   await expect(page.getByLabel('默认思考强度', { exact: true })).toHaveValue('high');
@@ -114,6 +123,7 @@ try {
   await page.getByRole('button', { name: '保存模型', exact: true }).click();
   await expect.poll(() => app.router.inference.models().find(model => model.id === 'fixture')?.maxOutputTokens).toBeUndefined();
   await page.reload();
+  await openFixtureService();
   await page.getByRole('button', { name: 'Synthetic model', exact: true }).click();
   await page.getByText('生成参数', { exact: true }).click();
   await page.getByText('高级生成限制', { exact: true }).click();
@@ -137,6 +147,27 @@ try {
   await expect(page.getByLabel('默认思考强度', { exact: true })).toBeVisible();
   assert.deepEqual(errors, []);
   await mkdir(join(project, 'test-results'), { recursive: true });
+  const published = bodies.length;
+  await page.getByRole('button', { name: '测试伙伴对话', exact: true }).click();
+  await expect(page.getByText('已收到正文 · 本次未验证工具调用', { exact: true })).toBeVisible();
+  assert.equal(bodies.length, published + 1);
+  assert.equal(bodies.at(-1).model, 'synthetic');
+  directoryAvailable = false;
+  await page.getByRole('button', { name: '刷新模型列表', exact: true }).click();
+  await expect(page.getByLabel('模型 ID', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '测试伙伴对话', exact: true })).toBeEnabled();
+  await page.getByLabel('默认思考强度', { exact: true }).selectOption('low');
+  await expect(page.getByRole('button', { name: '测试伙伴对话', exact: true })).toBeDisabled();
+  await page.getByLabel('默认思考强度', { exact: true }).selectOption('high');
+  await page.getByRole('button', { name: '服务设置', exact: true }).click();
+  await page.getByRole('button', { name: '添加另一种接口', exact: true }).click();
+  await page.getByRole('button', { name: '保存服务', exact: true }).click();
+  await expect.poll(() => app.router.inference.connections().filter(c => c.serviceId === 'fixture').length).toBe(1);
+  await page.getByRole('button', { name: '返回模型总览', exact: true }).click();
+  await expect(page.locator('.model-services-overview .card')).toHaveCount(1);
+  await expect(page.locator('.model-services-overview .model-endpoint')).toHaveCount(2);
+  await page.getByRole('button', { name: /Synthetic model/ }).click();
+  await expect(page.getByText('已收到正文 · 本次未验证工具调用', { exact: true })).toBeVisible();
   const report = {
     unknownMetadataExplained: true,
     manualDraftPreview: true,
@@ -150,6 +181,9 @@ try {
     wireReasoning: bodies[0].reasoning_effort,
     automaticReasoningHonored: true,
     automaticOutputPersists: true,
+    testsSavedModelDirectly: true,
+    unsavedModelCannotBeTested: true,
+    manualModelIdVisibleWithoutCatalog: true,
     pageErrors: errors.length,
     realProviderCalls: 0,
   };

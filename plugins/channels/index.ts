@@ -21,12 +21,9 @@ const bindingSchema = z.object({
   peer: z.string().min(1).max(300),
   conversationId: id,
   enabled: z.boolean().default(true),
-  alsoBubble: z.boolean().default(false),
   textMode: channelTextMode.optional(),
-  automaticSources: z.array(z.enum(['care', 'review', 'notification', 'trigger'])).default([]),
-  automaticTriggerKinds: z.array(id).max(100).default([]),
 });
-type Binding = z.infer<typeof bindingSchema> & { id: string; recipientKey?: string };
+type Binding = z.infer<typeof bindingSchema> & { id: string; recipientKey?: string; automaticSources?: string[]; automaticTriggerKinds?: string[] };
 const destinationId = (binding: Binding) => 'channels.binding.' + (binding.recipientKey ?? binding.id);
 // Keep the existing revision for all previously enabled bindings. Enabled is a
 // permission checked at send time; disabling a binding does not change its peer.
@@ -67,6 +64,17 @@ export class Channels {
   }
   bindings() {
     return this.store.documents<Binding>('channel-bindings');
+  }
+  // Saved pre-Deliveries bindings can still deliver and reconcile their original receipts.
+  private sender(adapter: string) {
+    const capabilities = this.ctx?.capabilities;
+    return ['channels.send@1', 'channels.saved-send@1'].flatMap(point => capabilities?.list(point) ?? [])
+      .find(provider => provider.id === adapter && provider.state === 'active');
+  }
+  legacyRecipients(conversationId: string, sources: string[]) {
+    return this.bindings().filter(binding => binding.conversationId === conversationId && binding.enabled &&
+      sources.some(source => (binding.automaticSources ?? []).some(s => s === source || (s === 'notification' && source === 'review')) ||
+        (binding.automaticTriggerKinds ?? []).some(kind => source === 'signal:' + kind))).map(destinationId);
   }
   async receive(
     input: { adapter: string; peer: string; remoteMessageId: string; text: string; sentAt?: string; sender?: string },
@@ -113,21 +121,18 @@ export class Channels {
       this.store.put('channel-inbound', requestId, { id: requestId, bindingId: binding.id, state: 'ignored', reason: 'character_disabled' });
       return { accepted: false, reason: 'character_disabled', requestId };
     }
-    const delivery = await this.deliveries.plan(binding.conversationId, 'human', [
-      destinationId(binding),
-      ...(binding.alsoBubble ? ['avatar.bubble'] : []),
-    ], { replyTo: input.remoteMessageId }, this.ctx.signal);
+    const delivery = await this.deliveries.plan(binding.conversationId, 'human',
+      [destinationId(binding)], { replyTo: input.remoteMessageId }, this.ctx.signal);
     const received = this.store.document<any>('channel-inbound', requestId);
     if (received) return { accepted: received.state === 'accepted', requestId };
     const current = this.store.document<Binding>('channel-bindings', binding.id);
-    if (!current?.enabled || current.peer !== binding.peer || current.adapter !== binding.adapter || current.conversationId !== binding.conversationId)
+    if (!current?.enabled || current.peer !== binding.peer || current.adapter !== binding.adapter || current.conversationId !== binding.conversationId || destinationId(current) !== destinationId(binding))
       return { accepted: false, reason: 'binding_changed', requestId };
     const result = this.router.enqueue({
         conversationId: binding.conversationId,
         text: input.text,
         requestId,
         source: 'human',
-        bubble: binding.alsoBubble,
         origin: { bindingId: binding.id, remoteMessageId: input.remoteMessageId },
         messageOrigin: { channel: provider.label.slice(0, 160), ...(input.sentAt ? { time: input.sentAt } : {}), ...(input.sender ? { sender: input.sender } : {}) },
         delivery,
@@ -159,12 +164,8 @@ export class Channels {
       this.events.emit('channels.updated', { id: key });
       return skipped;
     }
-    if (
-      !ctx.capabilities
-        .list('channels.send@1')
-        .some((p) => p.id === row.adapter && p.state === 'active')
-    )
-      return row;
+    const sender = this.sender(row.adapter);
+    if (!sender) return row;
     this.store.put('channel-outbound', key, { ...row, state: 'sending' });
     const personaId = this.store.conversation(message.conversationId)!.personaId;
     const signal = AbortSignal.any([ctx.signal, this.router.characterSignal(personaId)]);
@@ -177,7 +178,7 @@ export class Channels {
         : undefined;
       const result = deliveryResult.parse(
         await ctx.capabilities.invoke(
-          'channels.send@1',
+          sender.point,
           row.adapter,
           { ...row.payload, image },
           signal,
@@ -202,13 +203,13 @@ export class Channels {
       const kind = message.meta.triggerKind;
       return hasScopedSignalKey(kind)
         ? (binding.automaticTriggerKinds ?? []).includes(kind)
-        : binding.automaticSources.includes('notification');
+        : (binding.automaticSources ?? []).includes('notification');
     }
     const origin = run.meta.origin as { bindingId: string } | undefined;
     if (origin) return binding.id === origin.bindingId;
     if (run.source === 'trigger' && hasScopedSignalKey(run.meta.triggerKind))
       return (binding.automaticTriggerKinds ?? []).includes(run.meta.triggerKind);
-    return binding.automaticSources.includes(run.source as any);
+    return (binding.automaticSources ?? []).includes(run.source as any);
   }
   private flush() {
     if (!this.ctx) return;
@@ -231,11 +232,16 @@ export class Channels {
             role: 'channel',
             enabled:
               binding.enabled &&
-              !!this.ctx?.capabilities
-                .list('channels.send@1')
-                .some((provider) => provider.id === binding.adapter && provider.state === 'active'),
+              Boolean(this.sender(binding.adapter)),
           })),
       activate: (ctx) => {
+        this.store.transaction(() => {
+          for (const row of this.store.documents<Binding & { alsoBubble?: boolean }>('channel-bindings')) {
+            if (!('alsoBubble' in row)) continue;
+            const { alsoBubble, ...binding } = row;
+            this.store.put('channel-bindings', binding.id, binding);
+          }
+        });
         this.ctx = ctx;
         this.paused = false;
         contributeMaintenance(ctx.capabilities,'channels.outbound','通道发送',{
@@ -268,13 +274,13 @@ export class Channels {
           consumePermission: 'channels.deliver',
           cardinality: 'many',
         });
-        for (const point of ['send', 'inspect'])
+        for (const point of ['send', 'saved-send', 'inspect'])
           ctx.capabilities.define({
             id: `channels.${point}@1`,
             description:
-              point === 'send'
-                ? 'Present one canonical message through a selected adapter'
-                : 'Inspect delivery without repeating it',
+              point === 'inspect' ? 'Inspect delivery without repeating it'
+                : point === 'saved-send' ? 'Deliver for an existing legacy binding'
+                : 'Reply to a bindable external peer',
             input: deliveryInput,
             output: deliveryResult,
             providePermission: 'channels.adapter',
@@ -291,11 +297,10 @@ export class Channels {
         });
         ctx.capabilities.provide(deliveryPoint,'channels.outputs','会话通道',async (input,outputSignal)=>{
           if (input.action === 'list') {
-            const senders = ctx.capabilities.list('channels.send@1');
             const checks = ctx.capabilities.list(availability);
             const images = ctx.capabilities.list('channels.image-adapters@1');
             const targets = await Promise.all(this.bindings().filter(b => b.conversationId === input.conversationId).map(async binding => {
-              const sender = senders.find(p => p.id === binding.adapter);
+              const sender = this.sender(binding.adapter);
               const check = checks.find(p => p.id === binding.adapter);
               let eligibility: z.infer<typeof status> = binding.enabled
                 ? { ready: sender?.state === 'active' }
@@ -315,16 +320,14 @@ export class Channels {
                 presentation:'external', style:binding.adapter === 'qq.bot' ? 'external' : binding.adapter,
                 supportsImages:images.some(p => p.id === binding.adapter && p.state === 'active'),
                 revision:outputRevision(binding),
-                legacySources:!binding.enabled ? [] : [...binding.automaticSources, ...(binding.automaticTriggerKinds ?? []).map(kind => 'signal:' + kind),
-                  ...(binding.automaticSources.includes('notification') ? ['review'] : [])],
               };
             }));
             return { targets };
           }
           const binding=this.bindings().find(b=>destinationId(b)===input.targetId), envelope=input.envelope;
           if(!binding||!binding.enabled||binding.conversationId!==envelope.conversationId||outputRevision(binding)!==input.revision)return{result:{state:input.action==='inspect'?'unknown':'skipped',reason:'通道绑定已改变。'}};
-          const point=input.action==='inspect'?'channels.inspect@1':'channels.send@1';
-          if(!ctx.capabilities.list(point).some(p=>p.id===binding.adapter&&p.state==='active'))return{result:{state:input.action==='inspect'?'unknown':'skipped',reason:'通道插件当前不可用。'}};
+          const point=input.action==='inspect'?'channels.inspect@1':this.sender(binding.adapter)?.point;
+          if(!point||!ctx.capabilities.list(point).some(p=>p.id===binding.adapter&&p.state==='active'))return{result:{state:input.action==='inspect'?'unknown':'skipped',reason:'通道插件当前不可用。'}};
           const message=envelope.messageId?this.store.message(envelope.messageId):undefined;
           const signal=AbortSignal.any([outputSignal,ctx.signal,this.router.characterSignal(envelope.personaId)]);
           const image=message&&ctx.capabilities.list('channels.image-adapters@1').some(p=>p.id===binding.adapter&&p.state==='active')
@@ -370,11 +373,6 @@ export class Channels {
           'channels.write',
           (v) => {
             invariant(
-              v.automaticTriggerKinds.every(hasScopedSignalKey),
-              'channel_source',
-              '内建来源的投递范围由专用选项管理。',
-            );
-            invariant(
               this.store.conversation(v.conversationId),
               'missing_conversation',
               'Conversation not found',
@@ -392,11 +390,16 @@ export class Channels {
               'This external peer already has an active binding',
             );
             const previous = v.id ? this.store.document<Binding>('channel-bindings', v.id) : undefined;
+            const samePeer = previous && previous.adapter === v.adapter && previous.peer === v.peer && previous.conversationId === v.conversationId;
+            invariant(samePeer || ctx.capabilities.list('channels.send@1').some(p => p.id === v.adapter && p.state === 'active'),
+              'channel_adapter', '请选择已注册的外部消息渠道。');
             const textMode = v.textMode ?? (previous && previous.adapter === v.adapter ? previous.textMode : undefined);
             const changedRecipient = previous && (previous.adapter !== v.adapter || previous.peer !== v.peer ||
               previous.conversationId !== v.conversationId);
             const recipientKey = changedRecipient ? randomUUID() : previous?.recipientKey;
-            const row = { ...v, textMode, id: v.id ?? randomUUID(), ...(recipientKey && { recipientKey }) };
+            const row = { ...(samePeer && previous?.automaticSources && { automaticSources: previous.automaticSources }),
+              ...(samePeer && previous?.automaticTriggerKinds && { automaticTriggerKinds: previous.automaticTriggerKinds }),
+              ...v, textMode, id: v.id ?? randomUUID(), ...(recipientKey && { recipientKey }) };
             this.store.put('channel-bindings', row.id, row);
             this.events.emit('channels.updated', {});
             return row;

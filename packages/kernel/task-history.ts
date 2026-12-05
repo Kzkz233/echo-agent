@@ -1,7 +1,43 @@
+import type { TaskModelReceipt } from '../contracts/task-model.ts';
 import { describeFailure } from './task-failure.ts';
 import type { Deliveries } from './delivery.ts';
 import type { Store } from './store.ts';
 import type { OutputEnvelope } from '../contracts/delivery.ts';
+
+// Read the execution ledger even when the worker failed before producing a handoff.
+const workOrigin = `FROM documents w JOIN conversations c ON c.id=json_extract(w.data,'$.conversationId')
+  AND json_extract(c.data,'$.personaId')=json_extract(w.data,'$.personaId')`;
+export function latestFailedTaskExecutions(store: Store, type?: string) {
+  const rows = store.db.prepare(`SELECT json_extract(w.data,'$.origin.type') AS type,
+    json_extract(w.data,'$.origin.id') AS id, json_extract(w.data,'$.personaId') AS personaId,
+    json_extract(r.data,'$.createdAt') AS at, json_extract(r.data,'$.state') AS state
+    ${workOrigin} JOIN runs r ON r.rowid=(SELECT recent.rowid FROM runs recent
+      WHERE recent.conversation_id=c.id AND json_extract(recent.data,'$.state') IN ('failed','succeeded','cancelled','unknown')
+      ORDER BY recent.rowid DESC LIMIT 1)
+    WHERE w.namespace='work-sessions' AND (? IS NULL OR json_extract(w.data,'$.origin.type')=?)
+    ORDER BY at, r.rowid`).all(type ?? null, type ?? null);
+  const failed = new Map<string, string>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.type, row.id, row.personaId]);
+    if (row.state === 'failed') failed.set(key, String(row.at));
+    else failed.delete(key);
+  }
+  return failed;
+}
+
+export function taskExecutionFailures(store: Store, type: string, id: string, personaId?: string) {
+  const rows = store.db.prepare(`SELECT r.id, json_extract(r.data,'$.createdAt') AS at,
+    json_extract(r.data,'$.profileId') AS profile, json_extract(r.data,'$.meta.taskModel') AS model,
+    json_extract(r.data,'$.error') AS error
+    ${workOrigin} JOIN runs r ON r.conversation_id=c.id
+    WHERE w.namespace='work-sessions' AND json_extract(w.data,'$.origin.type')=$type
+      AND json_extract(w.data,'$.origin.id')=$id AND ($persona IS NULL OR json_extract(w.data,'$.personaId')=$persona)
+      AND json_extract(r.data,'$.state')='failed'
+    ORDER BY r.rowid DESC LIMIT 20`).all({ type, id, persona: personaId ?? null }) as
+    { id: string; at: string; profile: string; error: string | null; model: string | null }[];
+  return rows.map(row => ({ id: row.id, at: row.at, failure: describeFailure(store, row.error || '执行失败',
+    'execution', row.profile, row.model ? JSON.parse(row.model) as TaskModelReceipt : undefined) }));
+}
 
 // Match durable identities only. Older plugins stored the task reference in the
 // delivery plan or in the originating work session, before explicit result refs.
@@ -66,9 +102,12 @@ export function taskHistory(
     const childProfile = work?.conversationId === child?.conversationId && work?.parentConversationId === message.conversationId ? child?.profileId : undefined;
     const handoffError = parent?.error ?? queue?.error;
     return {
+      executionRunId: childProfile ? child?.id : undefined,
+      executionModel: childProfile ? child?.meta.taskModel : undefined,
+      handoffModel: parent?.meta.taskModel,
       executionFailure: receipt.context?.executionState === 'failed' && receipt.text
-        ? describeFailure(store, receipt.text, 'execution', childProfile) : undefined,
-      handoffFailure: handoffError ? describeFailure(store, handoffError, 'handoff', parent?.profileId) : undefined,
+        ? describeFailure(store, receipt.text, 'execution', childProfile, childProfile ? child?.meta.taskModel as TaskModelReceipt : undefined) : undefined,
+      handoffFailure: handoffError ? describeFailure(store, handoffError, 'handoff', parent?.profileId, parent?.meta.taskModel as TaskModelReceipt | undefined) : undefined,
       id: resultId,
       personaId: store.conversation(message.conversationId)?.personaId,
       runKey: receipt.context?.runKey as string | undefined,

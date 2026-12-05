@@ -137,13 +137,13 @@ test('native protocols retain explicit reasoning without inventing capability me
   assert.equal(profile.reasoningSupport, undefined);
 });
 
-test('canceling a run waiting on metadata prevents inference without canceling other readers', async (t) => {
+test('canceling a model directory reader leaves the shared fetch available to other readers', async (t) => {
   const app = await setup(t, []);
   let finish!: (value: any) => void;
   const backend = Object.assign(new FakeBackend(), { listModels: () => new Promise<any>((resolve) => { finish = resolve; }) });
   app.router.backends.set('api', backend);
   const profile = app.router.profile('test'), life = new AbortController();
-  const pending = app.router.inference.prepare({ ...profile, reasoning: 'high' }, undefined, life.signal);
+  const pending = app.router.inference.discover(profile, false, life.signal);
   const rejected = assert.rejects(pending);
   await until(() => Boolean(finish));
   const other = app.router.inference.discover(profile);
@@ -211,16 +211,25 @@ test('model metadata is cached, refreshed, shared with execution and invalidated
   const app = await setup(t, []), caller = { kind: 'ui' as const, permissions: new Set(['*']) };
   let reads = 0;
   const backend = Object.assign(new FakeBackend(), { listModels: async () => {
-    reads++; return readModelListing([{ id: 'choice', supported_reasoning_efforts: ['none', 'high', 'max'] }]);
+    reads++; return readModelListing([
+      { id: 'choice', supported_reasoning_efforts: ['none', 'high', 'max'] },
+      { id: 'another', max_output_tokens: 16000, supported_reasoning_efforts: ['none', 'low'] },
+    ]);
   } });
   app.router.backends.set('api', backend);
   await app.router.inference.saveConnection({ id: 'connection', name: 'Fixture', adapterId: 'core.api',
     config: { endpoint: 'http://127.0.0.1:1/v1' } });
   await app.router.inference.saveModel({ id: 'model', connectionId: 'connection', name: 'Fixture', model: 'choice', reasoning: 'high' });
+  await app.router.inference.saveModel({ id: 'another', connectionId: 'connection', name: 'Second fixture', model: 'another' });
   const snapshot = app.router.inference.models();
   const query = () => app.registry.call('profiles.reasoning', { profileId: 'model' }, caller);
-  const [a, b] = await Promise.all([query(), query()]);
+  const [directory, a, b] = await Promise.all([
+    app.registry.call('connections.models', { id: 'connection' }, caller), query(), query(),
+  ]);
+  assert.equal(directory.length, 2);
   assert.deepEqual(a, b); assert.equal(reads, 1);
+  assert.equal(app.router.profile('another').maxOutputTokens, 16000);
+  assert.deepEqual(app.router.profile('another').reasoningSupport?.levels, ['off','low']);
   assert.deepEqual(app.router.profile('model').reasoningSupport?.levels, ['off','high','max']);
   assert.deepEqual(app.router.inference.models(), snapshot);
   const chat = conversation(app);
@@ -234,5 +243,24 @@ test('model metadata is cached, refreshed, shared with execution and invalidated
   const connection = app.router.inference.connections().find((item) => item.id === 'connection')!;
   await app.router.inference.saveConnection({ ...connection, config: { endpoint: 'http://127.0.0.1:2/v1' } });
   assert.equal(app.router.profile('model').reasoningSupport, undefined);
+  assert.equal(app.router.profile('another').reasoningSupport, undefined);
+  const afterChange = await app.router.send({ conversationId: chat.id, requestId: 'second-turn', text: 'Synthetic', reasoning: 'high' });
+  assert.equal(afterChange.state, 'succeeded');
+  assert.equal(reads, 2);
   await query(); assert.equal(reads, 3);
+});
+
+test('a second interface shares a service and protected reference while keeping each model on its selected wire format', async t => {
+  const app = await setup(t);
+  const catalog = app.router.inference;
+  const original = catalog.connections().find(c => c.id === 'test')!;
+  const other = { ...original, id: 'second-interface', serviceId: original.id,
+    config: { ...original.config, protocol: 'openai-responses' } };
+  await catalog.saveConnection(other);
+  assert.equal(catalog.connectionProfile(other.id).apiKeyRef, catalog.connectionProfile(original.id).apiKeyRef);
+  assert.equal(catalog.resolve('test').protocol, 'openai-completions');
+  await catalog.saveModel({ id: 'second-wire-model', connectionId: other.id, name: 'Second', model: 'synthetic' });
+  assert.equal(catalog.resolve('second-wire-model').protocol, 'openai-responses');
+  await assert.rejects(catalog.saveConnection({ ...other, id: 'duplicate' }), { code: 'duplicate_interface' });
+  await assert.rejects(catalog.saveConnection({ ...other, config: { ...other.config, endpoint: 'http://127.0.0.1:23456/v1' } }), { code: 'service_origin_changed' });
 });

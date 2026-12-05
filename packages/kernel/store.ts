@@ -21,6 +21,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS messages_human_time ON messages(conversation_id,json_extract(data,'$.createdAt')) WHERE json_extract(data,'$.source')='human' AND json_extract(data,'$.role')='user';
       CREATE TABLE IF NOT EXISTS bindings (conversation_id TEXT PRIMARY KEY REFERENCES conversations(id), data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, conversation_id TEXT NOT NULL REFERENCES conversations(id), data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS runs_by_conversation ON runs(conversation_id);
       CREATE INDEX IF NOT EXISTS runs_source_time ON runs(json_extract(data,'$.source'),json_extract(data,'$.createdAt'));
       CREATE TABLE IF NOT EXISTS documents (namespace TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(namespace,id));
       CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, data TEXT NOT NULL);

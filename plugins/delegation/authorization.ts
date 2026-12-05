@@ -1,3 +1,4 @@
+import { workerModelChoice } from '../../packages/contracts/task-model.ts';
 import { realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { projectRoot, within } from '../../packages/backends/project-root.ts';
@@ -22,7 +23,7 @@ export async function authorizeExecution(
   const fixedId = policy.fixedProfileId || mainProfileId;
   invariant(!fixed || !request.profileId || request.profileId === fixedId,
     'worker_executor_fixed', '此伙伴已指定子任务执行器，请使用指定配置。');
-  const profileId = (fixed ? fixedId : request.profileId) || mainProfileId || policy.allowedProfileIds[0];
+  const { profileId, source } = workerModelChoice(request.profileId, mainProfileId, policy);
   invariant(
     profileId && (profileId === mainProfileId || policy.allowedProfileIds.includes(profileId)),
     'worker_model_grant',
@@ -96,6 +97,7 @@ export async function authorizeExecution(
     compaction: request.compaction ?? policy.compaction,
     maxOutputTokens: request.maxOutputTokens ?? policy.maxOutputTokens,
     profileId,
+    modelSource: source,
     projectDirectory,
     workspaces,
     write,

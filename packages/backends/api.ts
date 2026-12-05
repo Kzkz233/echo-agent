@@ -6,34 +6,15 @@ import {
   type GenerateResult,
   type Profile,
 } from '../contracts/index.ts';
-import { readModelListing, selectedReasoning, effectiveReasoning } from './model-metadata.ts';
-import { endpoint, modelApiKey, modelListRequest, modelProtocol, outputTokensField } from './protocol.ts';
+import { readModelListing } from './model-metadata.ts';
+import { endpoint, modelApiKey, modelListRequest, modelProtocol, outputTokensField, thinking } from './protocol.ts';
 import { protocolTranscript } from './transcript.ts';
 import { materializeMessage } from '../contracts/message-context.ts';
 import { ModelStepRetry, retryModelStream } from './model-retry.ts';
-export { endpoint } from './protocol.ts';
+import { reasoningReplayIssue, reasoningReplayRejected, responsesReplayMaterial } from './responses-replay.ts';
+export { endpoint, thinking } from './protocol.ts';
 
 export type SecretResolver = (reference: string) => Promise<string | undefined>;
-export function thinking(profile: Profile, override?: string) {
-  if (profile.reasoningStyle === 'none') return {};
-  profile = { ...profile, reasoningSupport: effectiveReasoning(profile, profile.reasoningSupport) };
-  const { effort } = selectedReasoning(profile, override);
-  const style =
-    profile.reasoningStyle === 'auto'
-      ? (profile.reasoningSupport?.style ?? 'effort')
-      : profile.reasoningStyle;
-  if (!effort || style === 'none') return {};
-  if (style === 'enable_thinking') return { enable_thinking: effort !== 'off' };
-  if (style === 'chat_template')
-    return { chat_template_kwargs: { enable_thinking: effort !== 'off' } };
-  if (style === 'deepseek')
-    return {
-      thinking: { type: effort === 'off' ? 'disabled' : 'enabled' },
-      ...(effort === 'off' ? {} : { reasoning_effort: effort }),
-    };
-  const wire = profile.reasoningSupport?.wireValues?.[effort];
-  return wire === null ? {} : { reasoning_effort: wire ?? (effort === 'off' ? 'none' : effort) };
-}
 export class ApiBackend implements Backend {
   kind = 'api' as const;
   constructor(
@@ -68,52 +49,94 @@ export class ApiBackend implements Backend {
     return { ok: true, kind: 'api', verified: 'upstream', modelCount: models.length, models };
   }
   async checkGeneration(profile: Profile, signal: AbortSignal) {
-    const { model, streams } = await modelProtocol({ ...profile, reasoningStyle: 'none' });
+    const { model, streams, reasoning, onPayload } = await modelProtocol(profile);
     const apiKey = modelApiKey(profile, await this.secrets(profile.apiKeyRef));
     invariant(apiKey, 'missing_credential', '请先保存此连接的 API Key。');
     const { normalizeContext } = await import('@earendil-works/pi-ai');
-    const messages: import('@earendil-works/pi-ai').Message[] = [
-      {
-        role: 'user', timestamp: Date.now(),
-        content: 'Call echo_connection_test once and then reply with its result as plain text.',
-      },
-    ];
-    const tool: import('@earendil-works/pi-ai').Tool = {
-      name: 'echo_connection_test',
-      description: 'Returns a fixed connection-test string without accessing any data.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false } as import('@earendil-works/pi-ai').Tool['parameters'],
+    type Message = import('@earendil-works/pi-ai').Message;
+    type Tool = import('@earendil-works/pi-ai').Tool;
+    const tool: Tool = {
+      name: 'echo_connection_test', description: 'Returns a fixed connection-test string without accessing any data.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false } as Tool['parameters'],
     };
-    const options = {
-      apiKey, maxTokens: 256, maxRetries: 0, cacheRetention: 'none' as const,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(Math.min(30000, profile.timeoutMs))]),
-      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
-        this.fetcher(input, { ...init, redirect: 'error' }),
-    };
-    const run = async () => {
-      const stream = streams.streamSimple(model, normalizeContext({ messages, tools: [tool] }), options);
+    const messages: Message[] = [{ role: 'user', timestamp: Date.now(),
+      content: 'Call echo_connection_test once and then reply with its result as plain text.' }];
+    const fields = new Set<string>();
+    let sent = false, accepted = false;
+    const run = async (turns: Message[], tools?: Tool[]) => {
+      let status = 0;
+      const stream = streams.streamSimple(model, normalizeContext({ messages: turns, tools }), {
+        apiKey, reasoning, onPayload, maxTokens: Math.min(profile.maxOutputTokens, 1024), maxRetries: 0, cacheRetention: 'none',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(Math.min(30000, profile.timeoutMs))]),
+        fetch: async (input, init) => {
+          if (typeof init?.body === 'string') {
+            const body = JSON.parse(init.body);
+            sent = true;
+            for (const key of ['reasoning_effort', 'enable_thinking', 'reasoning', 'thinking']) {
+              if (body[key] !== undefined) fields.add(key);
+            }
+            if (body.output_config?.effort !== undefined) fields.add('output_config.effort');
+            if (body.chat_template_kwargs?.enable_thinking !== undefined) fields.add('chat_template_kwargs.enable_thinking');
+          }
+          const response = await this.fetcher(input, { ...init, redirect: 'error' });
+          status = response.status;
+          return response;
+        },
+      });
       let textStreamed = false;
       for await (const event of stream)
         if (event.type === 'text_delta' && event.delta.trim()) textStreamed = true;
       const result = await stream.result();
-      invariant(['stop', 'toolUse'].includes(result.stopReason),
-        'provider_probe_failed', '推理测试未收到完整回复。请检查 API 协议、凭据和模型。');
+      if (reasoningReplayRejected(result.errorMessage ?? '')) throw new EchoError('provider_reasoning_replay', reasoningReplayIssue);
+      if (status >= 400) throw new EchoError('provider_http_' + status, `模型接口返回 HTTP ${status}。`);
+      invariant(['stop', 'toolUse'].includes(result.stopReason), 'provider_probe_failed', '推理测试未收到完整回复。请检查 API 协议、凭据和模型。');
+      accepted = true;
       return { result, textStreamed };
     };
-    const first = await run();
-    const call = first.result.content.find((part) => part.type === 'toolCall' && part.name === tool.name);
-    if (!call || call.type !== 'toolCall') {
-      invariant(first.textStreamed, 'provider_probe_failed', '推理测试未收到流式正文。');
-      return { ok: true, verified: 'generation', toolCall: false };
+    const result: { ok: boolean; verified: 'generation'; toolCall: boolean; continued: boolean; textReceived: boolean;
+      note?: string; error?: string; image?: { ok: boolean; error?: string } } =
+      { ok: false, verified: 'generation', toolCall: false, continued: false, textReceived: false };
+    const diagnostic = (e: unknown) => e instanceof EchoError ? e.message : '推理测试未收到完整回复。请检查 API 协议、凭据和模型。';
+    try {
+      const first = await run(messages, [tool]);
+      result.textReceived = first.textStreamed;
+      const call = first.result.content.find(part => part.type === 'toolCall' && part.name === tool.name);
+      if (call?.type === 'toolCall') {
+        result.toolCall = true;
+        messages.push(first.result, { role: 'toolResult', toolName: tool.name, toolCallId: call.id,
+          timestamp: Date.now(), isError: false, content: [{ type: 'text', text: 'ECHO_OK' }] });
+        const second = await run(messages, [tool]);
+        result.textReceived ||= second.textStreamed;
+        invariant(second.textStreamed && second.result.stopReason === 'stop' &&
+          second.result.content.some(part => part.type === 'text' && part.text.includes('ECHO_OK')),
+          'provider_probe_failed', '推理测试未收到工具调用后的流式回复。');
+        result.continued = true;
+        if (profile.protocol === 'openai-responses' && responsesReplayMaterial(first.result) === 'summary')
+          result.note = '工具测试已通过，但此连接只返回思考摘要，未验证完整思考数据的回传。';
+      } else invariant(first.textStreamed, 'provider_probe_failed', '推理测试未收到流式正文。');
+      result.ok = true;
+    } catch (error) {
+      signal.throwIfAborted();
+      result.error = diagnostic(error);
     }
-    messages.push(first.result, {
-      role: 'toolResult', toolName: tool.name, toolCallId: call.id,
-      timestamp: Date.now(), isError: false, content: [{ type: 'text', text: 'ECHO_OK' }],
-    });
-    const second = await run();
-    invariant(second.textStreamed && second.result.stopReason === 'stop' &&
-      second.result.content.some((part) => part.type === 'text' && part.text.includes('ECHO_OK')),
-      'provider_probe_failed', '推理测试未收到工具调用后的流式回复。');
-    return { ok: true, verified: 'generation', toolCall: true };
+    if (profile.vision) {
+      try {
+        const { makeVisionChallenge } = await import('./vision-probe.ts');
+        const challenge = await makeVisionChallenge();
+        const response = await run([{ role: 'user', timestamp: Date.now(), content: [
+          { type: 'text', text: 'Name the three bands of color from left to right. Use only three English color names separated by spaces.' },
+          { type: 'image', data: challenge.png, mimeType: 'image/png' },
+        ] }]);
+        const answer = response.result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join(' ')
+          .trim().toLowerCase().replace(/[,.;，。]+/g, ' ').trim().split(/\s+/).join(' ');
+        result.image = answer === challenge.answer ? { ok: true } : { ok: false, error: '图像测试的回答与测试图不符。' };
+      } catch (error) {
+        signal.throwIfAborted();
+        result.image = { ok: false, error: diagnostic(error) };
+      }
+      result.ok &&= result.image.ok;
+    }
+    return { ...result, reasoningRequest: { sent, fields: [...fields], accepted } };
   }
   async generate(request: GenerateRequest): Promise<GenerateResult> {
     request = { ...request, messages: request.messages.map(materializeMessage) };
@@ -335,6 +358,7 @@ export class ApiBackend implements Backend {
       }
     const result = await stream.result();
     if (result.stopReason === 'error' || result.stopReason === 'aborted') {
+      if (reasoningReplayRejected(result.errorMessage ?? '')) throw new EchoError('provider_reasoning_replay', reasoningReplayIssue);
       if (/content[_ -]?(?:filter|policy|moderation)|\brefusal\b/i.test(result.errorMessage ?? ''))
         throw new EchoError('provider_content_rejected', '提供方拒绝了本次内容。');
       throw new EchoError('provider_stream_lost', '模型请求未取得完整回执。请检查连接后手动决定是否重试。', true);

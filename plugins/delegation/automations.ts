@@ -143,6 +143,7 @@ export class AgentAutomations {
       });
       this.router.store.saveReceipt(receiptKey, { state: 'running', taskId: id });
       const run = await this.router.workSessions.run({ id: work.id, profileId: execution.profileId,
+        taskModel: this.router.modelReceipt(this.router.profile(execution.profileId), execution.modelSource ?? 'binding'),
         requestId, reasoning: execution.reasoning, timeoutMs: execution.timeoutMinutes * 60000,
         authority: { owner: 'delegation', taskType: type, taskId: id, permissions: execution.toolPermissions ?? [] },
         text: [execution.prompt, task.prompt,

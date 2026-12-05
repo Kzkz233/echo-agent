@@ -61,12 +61,23 @@ export class Agenda {
   items() {
     return this.store.documents<AgendaItem>('agenda');
   }
+  private changedIds = new Set<string>();
+  private changed(id: string) {
+    const queued = this.changedIds.size > 0;
+    this.changedIds.add(id);
+    if (queued) return;
+    queueMicrotask(() => {
+      const ids = Array.from(this.changedIds);
+      this.changedIds.clear();
+      this.arm();
+      this.events.emit('agenda.updated', ids.length === 1 ? { id: ids[0], ids } : { ids });
+    });
+  }
   remove(id: string, revision: number) {
     const old = this.store.document<AgendaItem>('agenda', id);
     invariant(old?.revision === revision, 'revision_conflict', '条目已变化');
     this.store.remove('agenda', id);
-    this.arm();
-    this.events.emit('agenda.updated', { id });
+    this.changed(id);
     return { removed: true };
   }
   save(raw: unknown) {
@@ -117,8 +128,7 @@ export class Agenda {
     );
     const row = { ...v, id: itemId, revision: v.revision + 1, updatedAt: new Date().toISOString() };
     this.store.put('agenda', itemId, row);
-    this.events.emit('agenda.updated', { id: itemId });
-    this.arm();
+    this.changed(itemId);
     return row;
   }
   private async validateFields(item: z.infer<typeof agendaItemSchema>, signal: AbortSignal) {
@@ -139,34 +149,54 @@ export class Agenda {
       );
     }
   }
-  async reschedule(raw: z.infer<typeof rescheduleInput>, signal: AbortSignal) {
+  private checkMoveOwner(items: AgendaItem[], personaId?: string) {
+    invariant(!personaId || items.every(item => item.personaId === personaId), 'agenda_owner', '请选择当前伙伴的日程。');
+  }
+  async reschedule(raw: z.infer<typeof rescheduleInput>, signal: AbortSignal, personaId?: string) {
     const input = rescheduleInput.parse(raw),
       fingerprint = createHash('sha256').update(JSON.stringify(input)).digest('hex');
     const prior = this.store.document<any>('agenda-changes', input.requestId);
     if (prior) {
       invariant(prior.fingerprint === fingerprint, 'idempotency_conflict', '改期请求内容已变化。');
+      this.checkMoveOwner(prior.before, personaId);
       return prior;
     }
     const root = this.store.document<AgendaItem>('agenda', input.id);
     invariant(root?.revision === input.revision, 'revision_conflict', '日程已变化，请刷新后重试。');
-    const all = this.items(),
-      ids = new Set([root.id]);
+    const all = this.items();
+    const byId = new Map(all.map(item => [item.id, item]));
+    const owners = new Map<string, AgendaItem>([[root.id, root]]);
+    for (const ref of input.selection ?? []) {
+      const selected = byId.get(ref.id);
+      invariant(selected?.revision === ref.revision, 'revision_conflict', '选中的日程已变化，请刷新后重试。');
+      owners.set(selected.id, selected);
+    }
     if (input.moveChildren) {
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const item of all)
-          if (item.parentId && ids.has(item.parentId) && !ids.has(item.id)) {
-            ids.add(item.id);
-            changed = true;
-          }
+      const children = new Map<string, string[]>();
+      for (const item of all) {
+        if (!item.parentId) continue;
+        const siblings = children.get(item.parentId) ?? [];
+        siblings.push(item.id);
+        children.set(item.parentId, siblings);
+      }
+      // Explicit selections own their branches, even if an ancestor was also selected.
+      for (const [id, owner] of owners) {
+        for (const child of children.get(id) ?? []) {
+          if (!owners.has(child)) owners.set(child, owner);
+        }
       }
     }
-    const before = all.filter((item) => ids.has(item.id)),
-      timezone = this.config().timezone;
+    const before = all.filter(item => owners.has(item.id));
+    this.checkMoveOwner(before,personaId);
+    const timezone = this.config().timezone;
     const day = (item: AgendaItem) =>
       item.date ?? (item.start ? localDay(new Date(item.start), timezone) : undefined);
-    const base = day(root),
+    if (input.fromDate) {
+      const range = agendaDayRange(root, timezone);
+      invariant(range && range[0] <= input.fromDate && input.fromDate <= range[1],
+        'agenda_date', '拖动起点不在该日程范围内。');
+    }
+    const base = input.fromDate ?? day(root) ?? (input.selection?.length ? before.map(day).filter((d): d is string => !!d).sort()[0] : undefined),
       delta = base ? Math.round((Date.parse(input.date) - Date.parse(base)) / 86400000) : 0;
     const shift = (value: string, n: number) =>
       new Date(Date.parse(value + 'T12:00:00Z') + n * 86400000).toISOString().slice(0, 10);
@@ -200,10 +230,10 @@ export class Agenda {
       if (input.extensions)
         for (const [owner, patch] of Object.entries(input.extensions)) {
           const old = (next.extensions[owner] as Record<string, unknown>) ?? {},
-            original = (root.extensions[owner] as Record<string, unknown>) ?? {};
+            original = (owners.get(item.id)!.extensions[owner] as Record<string, unknown>) ?? {};
           const inherited = Object.fromEntries(
             Object.entries(patch).filter(
-              ([key]) => item.id === root.id || old[key] === original[key],
+              ([key]) => item.id === owners.get(item.id)!.id || old[key] === original[key],
             ),
           );
           next.extensions = {
@@ -239,6 +269,9 @@ export class Agenda {
         );
         return receipt;
       }
+      if (input.moveChildren)
+        invariant(!this.items().some(item => item.parentId && owners.has(item.parentId) && !owners.has(item.id)),
+          'revision_conflict', '子任务已变化，未进行改期。');
       for (const item of before)
         invariant(
           this.store.document<AgendaItem>('agenda', item.id)?.revision === item.revision,
@@ -487,15 +520,15 @@ export class Agenda {
           },
           false,
         );
-        op('reschedule', '统一移动日程和子任务日期', rescheduleInput, 'agenda.write', (v, s) =>
-          this.reschedule(v, s),
+        op('reschedule', '统一移动日程和子任务日期', rescheduleInput, 'agenda.write', (v, s, caller) =>
+          this.reschedule(v, s, caller.personaId),
         );
         op(
           'undo',
           '撤销未被后续编辑覆盖的改期',
           z.object({ changeId: id, requestId: id }),
           'agenda.write',
-          (v) => {
+          (v, _signal, caller) => {
             const key = 'undo-' + v.requestId,
               old = this.store.document<any>('agenda-changes', key);
             if (old) {
@@ -504,10 +537,12 @@ export class Agenda {
                 'idempotency_conflict',
                 '撤销请求内容已变化。',
               );
+              this.checkMoveOwner(old.items, caller.personaId);
               return old;
             }
             const change = this.store.document<any>('agenda-changes', v.changeId);
             invariant(change?.before && change?.after, 'agenda_change', '改期记录不存在。');
+            this.checkMoveOwner(change.before, caller.personaId);
             return this.store.transaction(() => {
               for (const item of change.after)
                 invariant(
