@@ -10,6 +10,43 @@ import {
 import { setup, conversation, FakeBackend, until, submitFixtureReplies } from './helpers.ts';
 import type { StdioRpc } from '../packages/backends/rpc.ts';
 import { localTimestamp } from '../packages/kernel/time.ts';
+import { internal } from '../packages/kernel/registry.ts';
+import { editedCharacter } from '../plugins/persona/character-edits.ts';
+import { characterDraft } from '../plugins/persona/character-contracts.ts';
+
+test('committing an enabled observation in the companion editor arms the sampler after the companion becomes ready', async t => {
+  const app = await setup(t);
+  const calls: { method: string; border?: boolean }[] = [];
+  t.mock.method(app.observations, 'sample', async (work: (native: StdioRpc) => Promise<void>) => {
+    await work({ call: async (method: string, params: { showCaptureBorder?: boolean }) => {
+      calls.push({ method, border: params.showCaptureBorder });
+      return method === 'probe'
+        ? { allowed: true, signature: 'AAAA', proof: 'fixture', sources: [] }
+        : { allowed: true, jpeg: 'AAAA', timestamp: new Date().toISOString(), captureBackend: 'wgc', captureBorder: false };
+    } } as unknown as StdioRpc);
+  });
+  const base = characterDraft.parse(await app.registry.call('persona.character.commit', {
+    requestId: 'create-observer', draft: {
+      persona: { id: 'observer', name: 'Observer', prompt: 'Fixture' }, features: ['observation'], profileId: 'test',
+      tasks: [{ id: 'screen', type: 'observation.tasks', settings: { enabled: false, visionProfileId: 'test',
+        allowlist: [{ id: 'fixture', type: 'process', value: 'fixture.exe', enabled: true }] } }],
+    },
+  }, internal));
+  const next = { ...base, tasks: base.tasks.map(task => ({ ...task, settings: { ...task.settings, enabled: true } })) };
+  assert.equal(calls.length, 0);
+  await app.registry.call('persona.character.patch', { id: 'observer', requestId: 'enable-observer',
+    changes: editedCharacter(base, next, new Set()) }, internal);
+  await until(() => app.observations.status('screen').selected === 1);
+  const active = characterDraft.parse(await app.registry.call('persona.character.read', { id: 'observer' }, internal));
+  const edited = { ...active, tasks: active.tasks.map(task => ({ ...task, settings: { ...task.settings, name: 'Edited screen' } })) };
+  const before = calls.length;
+  await app.registry.call('persona.character.patch', { id: 'observer', requestId: 'edit-active-observer',
+    changes: editedCharacter(active, edited, new Set()) }, internal);
+  await until(() => app.observations.status('screen').selected > 1);
+  assert(calls.slice(before).some(call => call.method === 'capture'));
+  assert(calls.every(call => call.border === false));
+  assert.equal(app.observations.status('screen').captureBorder, false);
+});
 
 test('a capture denied after probe pauses status and later capture clears it', async (t) => {
   const app = await setup(t);

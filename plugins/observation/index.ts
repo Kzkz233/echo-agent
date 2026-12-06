@@ -1175,9 +1175,11 @@ export class Observations {
         });
         let readerRevision = this.sourceRevision();
         ctx.dispose(this.events.subscribe(event => {
-          if (event.type !== 'character.activity.changed') return;
-          for (const config of this.configurations())
-            if (config.personaId === event.data.personaId) this.tasks.get(config.id)?.stop();
+          if (event.type !== 'character.activity.changed' && event.type !== 'characters.updated') return;
+          const affected = this.configurations().filter(config => config.personaId === event.data.personaId);
+          if (!affected.length) return;
+          for (const config of affected)
+            if (!characterEnabled(this.store, config.personaId, 'observation')) this.tasks.get(config.id)?.stop();
           this.syncSampler();
         }));
         capabilities.subscribe(() => {
